@@ -112,7 +112,7 @@ async function runCompletion({ memory, history, currentTurn, turn, useTools, too
       }
 
       // Outcomes, not just a count: an empty final answer must not be read as "done" after a refusal.
-      turn.outcomes.push({ name: call.function.name, ok: result?.ok !== false, error: result?.error });
+      turn.outcomes.push({ name: call.function.name, ok: result?.ok !== false, error: result?.error, result });
       messages.push({ role: "tool", tool_call_id: call.id, name: call.function.name, content: JSON.stringify(result) });
     }
 

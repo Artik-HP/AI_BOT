@@ -44,6 +44,10 @@ function registerTextHandler(bot, commands, lab = null) {
       return;
     }
 
+    if (!isBotMessage && text && await commands.handleWordReply?.(msg, text)) {
+      return;
+    }
+
     await answerWithAi(bot, msg, aiText);
   }));
 }

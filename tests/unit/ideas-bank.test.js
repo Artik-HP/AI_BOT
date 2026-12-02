@@ -17,11 +17,11 @@ const call = (ctx, name, args) => executeTool(name, JSON.stringify(args), ctx);
 const idea = (title, extra = {}) => ({ title, pitch: `Суть идеи «${title}» в паре слов.`, ...extra });
 const titles = (result) => result.ideas.map((entry) => entry.title);
 
-test("наборы функций: идеи — свои четыре плюс память и напоминания, собеседник — прежние восемь", () => {
+test("наборы функций: банк, искры, память и напоминания для идей, прежние функции для собеседника", () => {
   const ideas = toolsFor("ideas");
   const companion = toolsFor("companion");
 
-  assert.deepEqual(ideas.names, ["idea_spark", "idea_save", "idea_list", "idea_update", "memory_save", "memory_search", "reminder_create"]);
+  assert.deepEqual(ideas.names, ["idea_spark", "idea_save", "idea_list", "idea_update", "idea_get", "idea_stats", "memory_save", "memory_search", "reminder_create"]);
   assert.deepEqual(ideas.names, IDEA_PERSONA_TOOLS);
   assert.deepEqual(ideas.definitions.map((tool) => tool.function.name), ideas.names);
   assert.deepEqual(companion.names, TOOL_NAMES);

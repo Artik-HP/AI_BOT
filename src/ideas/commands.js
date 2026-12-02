@@ -11,6 +11,7 @@ const IDEA_BUTTONS = {
   idea: "💡 Новая идея",
   spark: "🎲 Искра",
   brainstorm: "🧠 Штурм",
+  word: "🔤 Идея по слову",
   ...(BANK_ENABLED ? { ideas: "📚 Мои идеи" } : {})
 };
 
@@ -18,12 +19,13 @@ const IDEA_BUTTONS = {
 const IDEA_COMMANDS = [
   { command: "idea", description: "Придумать идеи по теме", usage: "/idea тема - придумать идеи (без темы - случайная искра)" },
   { command: "spark", description: "Случайная искра для идеи", usage: "/spark [проще|конкретнее] [тема] - случайная искра: область и одно-три условия, плюс приём" },
+  { command: "word", description: "Идея программы по слову", usage: "/word [windows|android] [слово] - идея программы для Windows 10/11 или Android по одному слову (без платформы - выбрать кнопкой)" },
   { command: "brainstorm", description: "Мозговой штурм по теме", usage: "/brainstorm тема - мозговой штурм: два приёма и много идей" },
   ...(BANK_ENABLED
     ? [{
       command: "ideas",
       description: "Мои сохранённые идеи",
-      usage: "/ideas [статус] [слово] [страница] - мои идеи (например /ideas в работе, /ideas кофе, /ideas 2), /ideas export - файлом, /ideas del код - удалить, /ideas clear - очистить все"
+      usage: "/ideas [статус] [слово] [страница] - мои идеи (например /ideas в работе, /ideas кофе, /ideas 2), /ideas show код - открыть, /ideas export - файлом, /ideas del код - удалить, /ideas clear - очистить все"
     }]
     : []),
   { command: "techniques", description: "Приёмы придумывания идей", usage: "/techniques - приёмы, которыми я придумываю идеи" }

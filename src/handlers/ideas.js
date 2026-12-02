@@ -1,9 +1,9 @@
 const CONFIG = require("../config");
 const logger = require("../utils/logger");
-const { cutSafely, splitMessage } = require("../utils/text");
+const { splitMessage } = require("../utils/text");
 const { trySendMessage } = require("../utils/safe");
 const { redact } = require("../utils/redact");
-const { formatTime, localParts } = require("../utils/time");
+const { localParts } = require("../utils/time");
 const { toolsBlocked } = require("../companion/engine");
 const { ideaReminders } = require("../companion/reminders");
 const { systemRng } = require("../companion/rules");
@@ -11,9 +11,11 @@ const { getStore } = require("../companion/store");
 const { TECHNIQUES } = require("../ideas/catalog");
 const bank = require("../ideas/bank");
 const { BANK_ENABLED, IDEA_BUTTONS, IDEA_COMMANDS } = require("../ideas/commands");
+const { STATUS_NAMES, bankStatusLine, renderIdeaCard } = require("../ideas/render");
 const { sparkHistory } = require("../ideas/recent");
 const { INGREDIENTS, formatSpark, formatTechnique, labelOf, techniqueById } = require("../ideas/spark");
 const { SPARK_CODE_PATTERN, decodeSpark } = require("../ideas/code");
+const { ASK_PLATFORM, PLATFORMS, askWord, parseWordArgument, wordRequest, wordWaits } = require("../ideas/word");
 const { actions, callbackMessage, clearKeyboard } = require("./actions");
 const { withMessageAuth } = require("../services/auth");
 const { getPersona } = require("../services/memory");
@@ -38,12 +40,11 @@ const EMPTY_BANK = "В банке пока пусто. Придумаем что
 
 const BANK_FOOTER = [
   "🆕 новая · 🔍 в работе · ✅ готово · 💤 отложена",
-  "Найти: /ideas слово. Только одного статуса: /ideas в работе. Удалить: /ideas del код. Сменить статус или текст — попроси меня в разговоре.",
+  "Найти: /ideas слово. Только одного статуса: /ideas в работе. Открыть: /ideas show код. Удалить: /ideas del код. Сменить статус или текст — попроси меня в разговоре.",
   ...(CONFIG.AI_LAB_ENABLED ? ["В лабораторию: /lab код — три варианта программы из идеи."] : [])
 ].join("\n");
 
 // Statuses as people read and type them (/status, /ideas). Each name also parses back as a filter.
-const STATUS_NAMES = { new: "новые", exploring: "в работе", done: "готово", parked: "отложены" };
 const STATUS_WORDS = [
   ["в работе", "exploring"], ["новые", "new"], ["готово", "done"], ["готовые", "done"], ["отложены", "parked"], ["отложенные", "parked"],
   ...bank.IDEA_STATUSES.map((status) => [status, status])
@@ -69,17 +70,6 @@ function parseIdeasArgument(argument) {
 // The command that shows this list again on another page: what "Дальше" and "Первая" print.
 function ideasCommand({ status, query }, page = 1) {
   return ["/ideas", status ? STATUS_NAMES[status] : null, query || null, page > 1 ? page : null].filter(Boolean).join(" ");
-}
-
-// "Банк идей: 5 (новые 2, в работе 1, готово 2)": statuses without ideas are left out.
-function bankStatusLine({ total, counts }) {
-  if (!total) {
-    return "Банк идей: 0";
-  }
-
-  const parts = bank.IDEA_STATUSES.filter((status) => counts[status]).map((status) => `${STATUS_NAMES[status]} ${counts[status]}`);
-
-  return `Банк идей: ${total} (${parts.join(", ")})`;
 }
 
 // Registered in src/bot.js (src/lifecycle.js) when the bank is on. /reset does not touch ideas: they are made by the person.
@@ -242,13 +232,9 @@ function renderIdeas(result, { query = "", status = null, page = 1, bankTotal = 
     ? `📚 Нашлось ${matched} из ${total}${name ? ` (${name})` : ""}${pageNote}:`
     : `📚 Твои идеи${name ? ` — ${name}` : ""} (${total})${pageNote}:`;
   const from = (page - 1) * SHOWN_IDEAS + 1;
-  const items = ideas.map((idea) => [
-    `${bank.STATUS_ICONS[idea.status]} ${idea.id} · ${idea.title}`,
-    idea.pitch.length > PITCH_PREVIEW_CHARS ? `${cutSafely(idea.pitch, PITCH_PREVIEW_CHARS)}…` : idea.pitch,
-    idea.next_step ? `Шаг: ${idea.next_step}` : null,
-    reminders[idea.id] ? `⏰ ${formatTime(reminders[idea.id], CONFIG.BOT_TIMEZONE)}` : null,
-    idea.tags.length ? idea.tags.map((tag) => `#${tag}`).join(" ") : null
-  ].filter(Boolean).join("\n"));
+  const items = ideas.map((idea) => renderIdeaCard(idea, {
+    reminder: reminders[idea.id], timeZone: CONFIG.BOT_TIMEZONE, pitchLimit: PITCH_PREVIEW_CHARS
+  }));
 
   return [
     header,
@@ -261,7 +247,12 @@ function renderIdeas(result, { query = "", status = null, page = 1, bankTotal = 
 }
 
 // `history` is shared with the model's idea_spark, so a spark shown on the card can later be changed in the talk.
-function createIdeaCommands({ bot, keyboard, rng = systemRng, store = getStore, history = sparkHistory }) {
+// The platform buttons of "🔤 Идея по слову": a word already typed after /word rides on them.
+function platformRows(word = "") {
+  return [Object.entries(PLATFORMS).map(([platform, { label }]) => ({ text: label, data: { platform, word } }))];
+}
+
+function createIdeaCommands({ bot, keyboard, rng = systemRng, store = getStore, history = sparkHistory, waits = wordWaits }) {
   // Long texts are cut into Telegram-sized messages; the keyboard rides on the last one.
   async function send(chatId, text) {
     const parts = splitMessage(text);
@@ -350,6 +341,19 @@ function createIdeaCommands({ bot, keyboard, rng = systemRng, store = getStore, 
 
           await send(chatId, removed.ok ? `Идея удалена.${cancelled}` : "Идеи с таким кодом нет.");
         }
+      } else if (word.toLowerCase() === "show") {
+        const code = bank.normalizeId(tail);
+
+        if (!code) {
+          await send(chatId, "Укажи код идеи из списка, например: /ideas show a1b2c3d4");
+          return;
+        }
+
+        const ideaStore = store();
+        const idea = bank.getFor(ideaStore, chatId, userId, code);
+        const reminder = idea ? ideaReminders(ideaStore, chatId, userId)[idea.id] : null;
+
+        await send(chatId, idea ? renderIdeaCard(idea, { reminder, timeZone: CONFIG.BOT_TIMEZONE }) : "Идеи с таким кодом нет.");
       } else if (["export", "экспорт"].includes(word.toLowerCase()) && !tail) {
         const { ideas } = bank.listFor(store(), chatId, userId, { limit: bank.IDEA_LIMITS.perScope });
 
@@ -384,8 +388,38 @@ function createIdeaCommands({ bot, keyboard, rng = systemRng, store = getStore, 
     }
   }
 
+  // "/word android кофе" asks at once; "/word android" waits for the word; without a platform the buttons ask for it.
+  async function word(msg, argument) {
+    const chatId = msg.chat.id;
+    const userId = msg.from?.id ?? chatId;
+    const { platform, word: typed } = parseWordArgument(argument);
+
+    if (platform && typed) {
+      waits.cancel(chatId, userId);
+      return answerWithAi(bot, msg, wordRequest(platform, typed));
+    }
+
+    if (platform) {
+      waits.start(chatId, userId, platform);
+      return send(chatId, askWord(platform));
+    }
+
+    waits.cancel(chatId, userId);
+    const buttons = actions.create({ chatId, userId, kind: "word", rows: platformRows(typed) });
+    const sent = await trySendMessage(bot, chatId, ASK_PLATFORM, { reply_markup: buttons.markup });
+
+    if (sent) {
+      buttons.attach(sent.message_id);
+      clearKeyboard(bot, chatId, buttons.previousMessageId);
+    }
+
+    return undefined;
+  }
+
   async function run(kind, msg, argument) {
     switch (kind) {
+      case "word":
+        return word(msg, argument);
       case "idea":
         return argument ? answerWithAi(bot, msg, `Придумай идеи по теме: ${argument}`) : spark(msg, "");
       case "spark": {
@@ -398,7 +432,9 @@ function createIdeaCommands({ bot, keyboard, rng = systemRng, store = getStore, 
       case "techniques":
         return send(msg.chat.id, renderTechniques());
       case "ideas":
-        return showIdeas(msg, argument);
+        return enqueueChatTask(msg.chat.id, () => withMessageAuth(msg, () => {
+          if (messageAuthorized(msg)) return showIdeas(msg, argument);
+        }));
       default:
         return undefined;
     }
@@ -417,6 +453,43 @@ function createIdeaCommands({ bot, keyboard, rng = systemRng, store = getStore, 
     },
     // "/start spark_<код>", directly or right after a password login.
     sparkFromCode,
+    // A text after a platform was chosen is the word. False when nothing is awaited from this person here.
+    async wordReply(msg, text) {
+      const chatId = msg.chat.id;
+      const platform = waits.take(chatId, msg.from?.id ?? chatId);
+      const typed = parseWordArgument(text).word;
+
+      if (!platform || !typed) {
+        return false;
+      }
+
+      await answerWithAi(bot, msg, wordRequest(platform, typed));
+      return true;
+    },
+    cancelWord(chatId, userId) {
+      waits.cancel(chatId, userId);
+    },
+    // A platform pressed under "🔤 Идея по слову": with a word from /word the model is asked at once, else the bot
+    // waits for the word.
+    wordButton(query, entry) {
+      const { platform, word: typed = "" } = entry.data;
+
+      if (!PLATFORMS[platform]) {
+        return { refuse: "Кнопка устарела" };
+      }
+
+      const msg = callbackMessage(query);
+
+      if (typed) {
+        return { run: () => answerWithAi(bot, msg, wordRequest(platform, typed)) };
+      }
+
+      return { run: async () => {
+        waits.start(msg.chat.id, msg.from?.id ?? msg.chat.id, platform);
+        clearKeyboard(bot, msg.chat.id, query.message.message_id);
+        await send(msg.chat.id, askWord(platform));
+      } };
+    },
     // Called by the reminder scheduler at the time of /daily. Throws when the card could not be sent, so that the
     // scheduler tries again. The spark becomes the chat's last one, so "поменяй поворот" works on it too.
     async deliverDaily({ chatId, userId }) {
@@ -491,5 +564,6 @@ module.exports = {
   renderTechniques,
   renderSparkCard,
   renderIdeas,
+  platformRows,
   createIdeaCommands
 };

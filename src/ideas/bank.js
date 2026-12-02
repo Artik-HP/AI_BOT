@@ -177,6 +177,15 @@ function listFor(store, chatId, userId, options = {}) {
   return store.view((data) => listIdeas(data, scopeKey(chatId, userId), options));
 }
 
+function getFor(store, chatId, userId, id) {
+  const scope = scopeKey(chatId, userId);
+
+  return store.view((data) => {
+    const idea = data.ideas[scope]?.find((entry) => entry.id === id);
+    return idea ? describeIdea(idea) : null;
+  });
+}
+
 // Used by "/ideas del код": the whole answer, with reminders_cancelled when the idea had reminders.
 function removeIdeaFor(store, chatId, userId, id) {
   return store.change((data) => updateIdea(data, scopeKey(chatId, userId), id.toLowerCase(), {}, true, 0));
@@ -268,6 +277,7 @@ module.exports = {
   updateIdea,
   listIdeas,
   listFor,
+  getFor,
   removeIdeaFor,
   removeFor,
   clearFor,

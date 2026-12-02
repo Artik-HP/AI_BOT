@@ -11,7 +11,7 @@ const bank = require("../ideas/bank");
 const { IDEA_TOOL_DEFINITIONS, IDEA_HANDLERS } = require("../ideas/tools");
 const { sparkHistory } = require("../ideas/recent");
 
-// The eight functions prompt.md is written for, plus the four of the ideas character (src/ideas/tools.js).
+// The companion functions described in prompt.md and the ideas functions from src/ideas/tools.js.
 // The model never passes whose data it means: the owner is the person whose Telegram message is being answered
 // (ctx.userId), and shared state is scoped to this chat (ctx.chatId).
 
@@ -167,10 +167,10 @@ const TOOL_DEFINITIONS = [
 
 const TOOL_NAMES = TOOL_DEFINITIONS.map((tool) => tool.function.name);
 
-// Which functions each character gets. "companion" keeps the eight it was written for; "ideas" gets its own four
+// Which functions each character gets. "companion" keeps its original set; "ideas" gets its bank and spark functions
 // plus the generic memory and reminders. The list is part of the request, and executeTool refuses anything outside
 // it, so a chat of one character cannot reach the functions of another even if the model invents the call.
-const IDEA_PERSONA_TOOLS = ["idea_spark", "idea_save", "idea_list", "idea_update", "memory_save", "memory_search", "reminder_create"];
+const IDEA_PERSONA_TOOLS = ["idea_spark", "idea_save", "idea_list", "idea_update", "idea_get", "idea_stats", "memory_save", "memory_search", "reminder_create"];
 const ALL_DEFINITIONS = [...TOOL_DEFINITIONS, ...IDEA_TOOL_DEFINITIONS];
 
 function toolsFor(persona) {

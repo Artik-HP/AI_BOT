@@ -86,7 +86,8 @@ const MAIN_KEYBOARD = {
   reply_markup: {
     keyboard: [
       [{ text: BUTTONS.idea }, { text: BUTTONS.spark }],
-      [{ text: BUTTONS.brainstorm }, ...(BUTTONS.ideas ? [{ text: BUTTONS.ideas }] : [])],
+      [{ text: BUTTONS.word }, { text: BUTTONS.brainstorm }],
+      ...(BUTTONS.ideas ? [[{ text: BUTTONS.ideas }]] : []),
       [{ text: BUTTONS.help }, { text: BUTTONS.status }],
       [{ text: BUTTONS.voice }, { text: BUTTONS.reset }],
       [{ text: BUTTONS.menu }],
@@ -190,7 +191,8 @@ function initCommands(telegramBot) {
   registerActions(bot, {
     spark: (query, entry) => ideaCommands.sparkButton(query, entry),
     ideas: (query, entry) => ({ run: () => answerWithAi(bot, callbackMessage(query), entry.data.text) }),
-    daily: (query, entry) => ideaCommands.dailyButton(query, entry)
+    daily: (query, entry) => ideaCommands.dailyButton(query, entry),
+    word: (query, entry) => ideaCommands.wordButton(query, entry)
   });
 
   onUserText(/^\/start(?:@\w+)?(?:\s|$)/, async (msg) => {
@@ -635,6 +637,11 @@ async function resetChatMemory(chatId) {
 async function handleMenuButton(chatId, text, userId = chatId, msg = null) {
   const ideaKind = kindForButton(text);
 
+  // Any menu button ends a wait for the word of "🔤 Идея по слову": the next text is not that word any more.
+  if (ideaKind || Object.values(BUTTONS).includes(text)) {
+    ideaCommands?.cancelWord(chatId, userId);
+  }
+
   if (ideaKind) {
     if (!msg || !ideaCommands) {
       return false;
@@ -670,6 +677,11 @@ async function handleMenuButton(chatId, text, userId = chatId, msg = null) {
   }
 
   return false;
+}
+
+// The text a person types after choosing a platform under "🔤 Идея по слову". False when no word is awaited.
+async function handleWordReply(msg, text) {
+  return Boolean(ideaCommands) && ideaCommands.wordReply(msg, text);
 }
 
 async function handleInlineMenu(chatId, messageId, action, userId = chatId, chatType = "private") {
@@ -721,6 +733,7 @@ module.exports = {
   sendBotMessageFromCommand,
   resetChatMemory,
   handleMenuButton,
+  handleWordReply,
   handleInlineMenu,
   isPrivateChat,
   lifecycleHooks

@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const { withApp } = require("../helpers/app");
 const { reply } = require("../helpers/fakeOpenRouter");
 const { SPARK_LABELS } = require("../../src/ideas/catalog");
-const { IDEAS, callsThen, inlineKeyboard, say, userTurnOf } = require("../helpers/ideasChat");
+const { IDEAS, callsThen, inlineKeyboard, say, userTurnOf, readStore } = require("../helpers/ideasChat");
 
 const keycap = (digit) => `${digit}${String.fromCodePoint(0xfe0f)}${String.fromCodePoint(0x20e3)}`;
 const IDEA_LIST = [1, 2, 3].map((n) => `${keycap(n)} Идея номер ${n}`).join("\n");
@@ -88,6 +88,29 @@ test("голосовое идёт тем же конвейером: ответ �
     await tg.waitFor(() => lastKeyboard(tg) !== null, 10000, "ответ на голосовое с кнопками");
     assert.equal(lastKeyboard(tg).text, IDEA_LIST);
     assert.ok(lastKeyboard(tg).buttons.some((button) => button.text === "Развей 3"));
+  });
+});
+
+test("кнопка сохраняет идею в банк, после выхода действие с прежней кнопки не выполняется", async () => {
+  await withApp({ env: IDEAS }, async ({ tg, or, app }) => {
+    const chatId = 5608;
+    or.chat = () => reply(IDEA_LIST);
+    await say(tg, chatId, "придумай идеи");
+    const keyboard = lastKeyboard(tg);
+    const idea = { title: "Книжный обмен", pitch: "Читатели оставляют книги и забирают другие." };
+
+    callsThen(or, [["idea_save", idea]], "Идея сохранена.");
+    const { texts } = await pressAndWait(tg, chatId, keyboard, "💾 2");
+    assert.deepEqual(texts, ["Идея сохранена."]);
+    const [saved] = readStore(app).ideas["5608:5608"];
+    assert.equal(saved.title, idea.title);
+    assert.match((await say(tg, chatId, `/ideas show ${saved.id}`))[0], /Читатели оставляют книги/);
+
+    await say(tg, chatId, "/logout");
+    const requests = or.chatRequests().length;
+    assert.match((await press(tg, chatId, keyboard, "💾 2")).text, /Сначала войди/);
+    assert.equal(or.chatRequests().length, requests);
+    assert.deepEqual(readStore(app).ideas["5608:5608"], [saved]);
   });
 });
 

@@ -130,6 +130,7 @@ function registerLifecycle({ commands, lab }) {
 
   lifecycle.registerModule("chatMemory", require("./services/memory").lifecycleHooks);
   lifecycle.registerModule("sparkHistory", require("./ideas/recent").lifecycleHooks);
+  lifecycle.registerModule("wordIdea", require("./ideas/word").lifecycleHooks);
 
   if (CONFIG.COMPANION_TOOLS_ENABLED) {
     lifecycle.registerModule("facts", require("./companion/tools").lifecycleHooks);

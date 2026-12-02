@@ -64,7 +64,7 @@ async function keyboardOf(tg, chatId) {
   return JSON.parse(withKeyboard.reply_markup).keyboard.flat().map((button) => button.text);
 }
 
-test("по умолчанию бот — генератор идей: промпт идей, четыре идейные функции плюс память, пустой банк, знакомство", async () => {
+test("по умолчанию бот — генератор идей: промпт, набор функций, пустой банк и знакомство", async () => {
   await withApp({ env: IDEAS }, async ({ tg, or }) => {
     or.chat = () => reply("Вот три идеи для кофейни");
 
@@ -75,10 +75,46 @@ test("по умолчанию бот — генератор идей: промп
 
     assert.deepEqual(request.body.tools.map((tool) => tool.function.name), IDEA_PERSONA_TOOLS);
     assert.match(system, /^Ты — Генератор идей, AI-бот в Telegram, который придумывает новые идеи/);
-    assert.match(system, /Функции в этом запросе: idea_spark, idea_save, idea_list, idea_update, memory_save, memory_search, reminder_create\n/);
+    assert.ok(system.includes(`Функции в этом запросе: ${IDEA_PERSONA_TOOLS.join(", ")}\n`));
+    assert.match(system, /Дали код и попросили открыть.*вызови idea_get/);
+    assert.match(system, /Для сводки.*вызови idea_stats/);
     assert.match(system, /Банк идей: пока пуст/);
     assert.match(system, /действуй по разделу СТАРТ/, "первое сообщение человека");
     assert.doesNotMatch(system, /roll_dice|character_update|game_state_save/);
+  });
+});
+
+test("полная карточка и сводка работают через функции модели, карточка доступна и через /ideas show без модели", async () => {
+  await withApp({ env: IDEAS }, async ({ tg, or, app }) => {
+    const owner = 5120;
+    const pitch = "Книжный клуб обсуждает одну короткую книгу за встречу. ".repeat(4) + "По итогам участники выбирают следующую книгу.";
+    saveIdea(or, { title: "Книжный клуб", pitch, tags: ["чтение"], next_step: "Забронировать зал" });
+    await say(tg, owner, "сохрани идею о книжном клубе");
+    const [{ id }] = readStore(app).ideas[`${owner}:${owner}`];
+    const requests = or.chatRequests().length;
+
+    const [preview] = await say(tg, owner, "/ideas");
+    assert.equal(preview.includes(pitch), false);
+    const [card] = await say(tg, owner, `/ideas show #${id.toUpperCase()}.`);
+    assert.ok(card.includes(pitch));
+    assert.match(card, /Шаг: Забронировать зал\n#чтение/);
+    assert.match((await say(tg, owner, "/ideas show"))[0], /Укажи код идеи/);
+    assert.equal((await say(tg, owner + 1, `/ideas show ${id}`))[0], "Идеи с таким кодом нет.");
+    assert.equal(or.chatRequests().length, requests);
+
+    or.chat = (record) => (lastMessage(record).role === "tool"
+      ? reply(toolResults(record).at(-1).idea.pitch)
+      : toolCalls(["idea_get", { id }]));
+    assert.deepEqual(await say(tg, owner, `открой идею ${id}`), [pitch]);
+
+    or.chat = (record) => {
+      if (lastMessage(record).role !== "tool") return toolCalls(["idea_stats", {}]);
+
+      const { total, counts } = toolResults(record).at(-1);
+      return reply(`Всего: ${total}, новых: ${counts.new}, готовых: ${counts.done}`);
+    };
+    assert.deepEqual(await say(tg, owner, "сколько у меня новых и готовых идей?"), ["Всего: 1, новых: 1, готовых: 0"]);
+    assert.deepEqual(readStore(app).ideas[`${owner}:${owner}`].map((idea) => idea.id), [id]);
   });
 });
 
@@ -300,6 +336,7 @@ test("COMPANION_TOOLS_ENABLED=false: у идей нет функций и бан
 
     assert.equal(request.body.tools, undefined);
     assert.match(request.body.messages[0].content, /Функции в этом запросе: нет ни одной/);
+    assert.match(request.body.messages[0].content, /Команды банка идей: отключены/);
     assert.doesNotMatch(request.body.messages[0].content, /Банк идей:/);
 
     const [card, answer] = await say(tg, 5112, "/spark", { count: 2 });

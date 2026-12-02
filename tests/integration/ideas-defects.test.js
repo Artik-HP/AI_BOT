@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const { withApp } = require("../helpers/app");
 const { failure, reply } = require("../helpers/fakeOpenRouter");
 const { SPARK_LABELS } = require("../../src/ideas/catalog");
-const { IDEAS, toolCalls, toolResults, lastMessage, callsThen, say } = require("../helpers/ideasChat");
+const { IDEAS, toolCalls, toolResults, lastMessage, callsThen, say, readStore } = require("../helpers/ideasChat");
 
 const LABEL_KEYS = Object.fromEntries(Object.entries(SPARK_LABELS).map(([key, label]) => [label, key]));
 
@@ -43,6 +43,55 @@ test("D1: функция отказала, модель промолчала —
 
     callsThen(or, [["idea_update", { id: "deadbeef", status: "done" }]], "");
     assert.deepEqual(await say(tg, 5201, "отметь готовой"), ["Действие не выполнилось. Попробуй ещё раз или скажи иначе."]);
+  });
+});
+
+test("если модель вернула пустой текст, бот показывает прочитанные данные банка", async () => {
+  await withApp({ env: IDEAS }, async ({ tg, or, app }) => {
+    const chatId = 5204;
+
+    callsThen(or, [["idea_save", { ...GOOD_IDEA, next_step: "Найти помещение" }]]);
+    await say(tg, chatId, "сохрани идею кофейни");
+    const [{ id }] = readStore(app).ideas["5204:5204"];
+
+    callsThen(or, [["idea_get", { id }]], "");
+    const [card] = await say(tg, chatId, `открой идею ${id}`);
+    assert.equal(card, `🆕 ${id} · ${GOOD_IDEA.title}\n${GOOD_IDEA.pitch}\nШаг: Найти помещение`);
+
+    callsThen(or, [["idea_list", { query: "кофейня" }]], "");
+    assert.match((await say(tg, chatId, "найди идеи про кофейню"))[0], new RegExp(`Найдено идей: 1\\.[\\s\\S]*${id} · Кофейня-библиотека`));
+
+    callsThen(or, [["idea_stats", {}]], "");
+    assert.deepEqual(await say(tg, chatId, "сколько у меня идей?"), ["Банк идей: 1 (новые 1, в работе 0, готово 0, отложены 0)"]);
+    assert.deepEqual(await say(tg, chatId + 1, "сколько у меня идей?"), ["Банк идей: 0 (новые 0, в работе 0, готово 0, отложены 0)"]);
+
+    callsThen(or, [["idea_get", { id }]], "");
+    assert.match((await say(tg, chatId + 1, `открой идею ${id}`))[0], /идея с таким кодом не найдена.*\/ideas/i);
+
+    callsThen(or, [["idea_get", { id }], ["idea_stats", {}]], "");
+    const [partial] = await say(tg, chatId + 1, `открой ${id} и покажи статистику`);
+    assert.match(partial, /Сделано не всё:[\s\S]*Банк идей: 0/);
+    assert.doesNotMatch(partial, /Кофейня-библиотека/);
+  });
+});
+
+test("команда /ideas ждёт более раннее сохранение из того же чата", async () => {
+  await withApp({ env: IDEAS }, async ({ tg, or }) => {
+    const chatId = 5206;
+    or.chat = (record) => (lastMessage(record).role === "tool"
+      ? reply("Сохранил идею")
+      : { ...toolCalls(["idea_save", GOOD_IDEA]), delayMs: 800 });
+
+    const before = tg.texts().length;
+    tg.message({ chatId, text: "сохрани идею кофейни" });
+    await tg.waitFor(() => or.chatRequests().length === 1, 8000, "запрос на сохранение");
+    tg.message({ chatId, text: "/ideas" });
+    await tg.waitFor(() => tg.texts().length >= before + 2, 10000, "результат сохранения и список");
+
+    const [saved, list] = tg.texts().slice(before);
+    assert.equal(saved, "Сохранил идею");
+    assert.match(list, /Твои идеи \(1\)[\s\S]*Кофейня-библиотека/);
+    assert.equal(or.chatRequests().length, 2, "/ideas работает без дополнительного запроса к модели");
   });
 });
 
@@ -88,6 +137,10 @@ test("D6: подсказка «перекину только это» не об�
     or.chat = (record) => (record.body.tools ? failure(400, "No endpoints found that support tool use") : reply("ок без функций"));
 
     assert.deepEqual(await say(tg, 5203, "привет"), ["ок без функций"]);
+    const [withTools, fallback] = or.chatRequests();
+    assert.ok(withTools.body.tools.length);
+    assert.equal(fallback.body.tools, undefined);
+    assert.match(fallback.body.messages[0].content, /Команды банка идей: доступны \(\/ideas, \/ideas show код, \/status\)/);
 
     const [card] = await say(tg, 5203, "/spark", { count: 2 });
 
