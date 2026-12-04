@@ -2,7 +2,7 @@ process.env.LOG_LEVEL = "silent";
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { SPARK_POOLS, SPARK_LABELS, TECHNIQUES } = require("../../src/ideas/catalog");
+const { SPARK_POOLS, SPARK_LABELS, DOMAIN_CATEGORIES, TECHNIQUES } = require("../../src/ideas/catalog");
 const { INGREDIENT_POOLS, SPARK_SHAPES, composeSpark, rollSparks, pickTechnique, labelOf, formatSpark, formatTechnique } = require("../../src/ideas/spark");
 const { systemRng } = require("../../src/companion/rules");
 const { fixedRng } = require("../helpers/companionFixtures");
@@ -43,7 +43,7 @@ test("приёмы: уникальные id и названия, имя и оп�
 });
 
 test("подписи ингредиентов: у известных ключей русские, у неизвестного — ключ с заглавной", () => {
-  assert.deepEqual(Object.keys(SPARK_LABELS), ["domain", "constraint", "twist", "audience"]);
+  assert.deepEqual(Object.keys(SPARK_LABELS), ["domain", "domain2", "problem", "constraint", "resource", "twist", "audience", "level"]);
   assert.equal(labelOf("domain"), "Область");
   assert.equal(labelOf("audience"), "Для кого");
   assert.equal(labelOf("mood"), "Mood");
@@ -156,6 +156,23 @@ for (const shape of SPARK_SHAPES) {
 const shapeOf = (spark) => SPARK_SHAPES.find((shape) => shape.ingredients.join() === Object.keys(spark).join());
 const poolOf = (ingredient) => SPARK_POOLS[INGREDIENT_POOLS[ingredient]];
 
+// The values the composer may draw for `ingredient` after `partial`: the whole pool, except for the second area of a
+// crossing, which comes from another group than the first area.
+const allowedPool = (ingredient, partial) => (ingredient === "domain2"
+  ? poolOf(ingredient).filter((value) => value !== partial.domain && DOMAIN_CATEGORIES[value] !== DOMAIN_CATEGORIES[partial.domain])
+  : poolOf(ingredient));
+
+// What a generator answering 0 after the shape roll draws: the first allowed value of every ingredient.
+function firstValues(shape) {
+  const partial = {};
+
+  for (const ingredient of shape.ingredients) {
+    partial[ingredient] = allowedPool(ingredient, partial)[0];
+  }
+
+  return partial;
+}
+
 test("формы искры: у каждой имя, вес и состав; имена и составы не повторяются; классика на месте", () => {
   assert.ok(SPARK_SHAPES.length >= 2);
   assert.equal(new Set(SPARK_SHAPES.map((shape) => shape.name)).size, SPARK_SHAPES.length);
@@ -197,7 +214,7 @@ test("каждая форма достижима: скриптованный б�
       const spark = composeSpark(SPARK_POOLS, firstThen(roll));
 
       assert.deepEqual(Object.keys(spark), shape.ingredients, `${shape.name}: бросок ${roll}`);
-      assert.deepEqual(Object.values(spark), shape.ingredients.map((ingredient) => poolOf(ingredient)[0]), `${shape.name}: после выбора формы берётся первый элемент каждого пула`);
+      assert.deepEqual(spark, firstValues(shape), `${shape.name}: после выбора формы берётся первый допустимый элемент каждого пула`);
     }
   }
 });
@@ -212,10 +229,10 @@ test("порядок обращений к генератору: один бро
       }
     };
 
-    composeSpark(SPARK_POOLS, recorder);
+    const spark = composeSpark(SPARK_POOLS, recorder);
 
     assert.deepEqual(calls[0], [0, TOTAL_WEIGHT - 1], `${shape.name}: выбор формы`);
-    assert.deepEqual(calls.slice(1), shape.ingredients.map((ingredient) => [0, poolOf(ingredient).length - 1]), `${shape.name}: по одному вызову на ингредиент`);
+    assert.deepEqual(calls.slice(1), shape.ingredients.map((ingredient) => [0, allowedPool(ingredient, spark).length - 1]), `${shape.name}: по одному вызову на ингредиент`);
   }
 });
 

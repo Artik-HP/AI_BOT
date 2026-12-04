@@ -1,6 +1,6 @@
 {
   "name": "ai_bot",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Telegram-бот на Node.js: OpenRouter (текст, голос, фото), ассистент аккаунта, bot-to-bot и userbot",
   "main": "index.js",
   "private": true,

@@ -11,6 +11,11 @@
   const codeText = document.getElementById("code");
   const botLink = document.getElementById("spark-link");
   const shapeButtons = Array.from(document.querySelectorAll("[data-shape]"));
+  const modeSelect = document.getElementById("mode");
+  const chaosSelect = document.getElementById("chaos");
+  const modeHint = document.getElementById("mode-hint");
+  const sketchBox = document.getElementById("sketch-box");
+  const sketchText = document.getElementById("sketch");
 
   if (!spark || !slots || !rollButton) {
     return;
@@ -41,6 +46,30 @@
     technique.textContent = `Приём «${payload.technique.name}»: ${payload.technique.how}`;
     note.textContent = "";
     showCode(payload);
+    showSketch(payload);
+  }
+
+  // The sketch of the local algorithm ("Искра без AI"), as plain text.
+  function showSketch(payload) {
+    if (!sketchBox || !sketchText) {
+      return;
+    }
+
+    sketchText.textContent = typeof payload.sketch === "string" ? payload.sketch : "";
+    sketchBox.hidden = !sketchText.textContent;
+  }
+
+  // What the chosen mode and chaos level do, under the pickers.
+  function showHint() {
+    if (!modeHint) {
+      return;
+    }
+
+    const hints = [modeSelect, chaosSelect]
+      .map((select) => select?.selectedOptions?.[0]?.dataset.hint)
+      .filter(Boolean);
+
+    modeHint.textContent = hints.join(" · ");
   }
 
   // The code continues this spark in the bot (/spark код). The link is used only if it is an https address.
@@ -66,7 +95,14 @@
   }
 
   async function load() {
-    const url = shape ? `/api/spark?shape=${encodeURIComponent(shape)}` : "/api/spark";
+    const params = new URLSearchParams();
+
+    if (shape) params.set("shape", shape);
+    if (modeSelect?.value && modeSelect.value !== "normal") params.set("mode", modeSelect.value);
+    if (chaosSelect?.value) params.set("chaos", chaosSelect.value);
+
+    const query = params.toString();
+    const url = query ? `/api/spark?${query}` : "/api/spark";
     const response = await fetch(url, { headers: { accept: "application/json" } });
 
     if (!response.ok) {
@@ -80,8 +116,8 @@
   function busy(state) {
     rollButton.disabled = state;
 
-    for (const button of shapeButtons) {
-      button.disabled = state;
+    for (const control of [...shapeButtons, modeSelect, chaosSelect]) {
+      if (control) control.disabled = state;
     }
   }
 
@@ -135,6 +171,14 @@
     button.addEventListener("click", () => choose(button));
   }
 
+  for (const select of [modeSelect, chaosSelect]) {
+    select?.addEventListener("change", () => {
+      showHint();
+      roll();
+    });
+  }
+
+  showHint();
   rollButton.addEventListener("click", roll);
   copyButton.addEventListener("click", copy);
   roll();

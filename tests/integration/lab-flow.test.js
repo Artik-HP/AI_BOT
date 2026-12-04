@@ -4,6 +4,9 @@ const fs = require("fs");
 const { withApp, launchApp, waitReady } = require("../helpers/app");
 const fixtures = require("../helpers/labFixtures");
 const { callsThen } = require("../helpers/ideasChat");
+
+// A card line of any ingredient of the catalog ("Область: …", "Проблема: …", …).
+const INGREDIENT_LINE = new RegExp(`^(${Object.values(require("../../src/ideas/catalog").SPARK_LABELS).join("|")}): `);
 const USER = 9800;
 const ENV = { BOT_OWNER_CHAT_ID: String(USER) };
 const ctxKey = `${USER}:${USER}`;
@@ -270,7 +273,7 @@ test("L2: «🎲 Искра» на экране идей программ — б
     await choose(tg, app, "lab_spark");
 
     const card = tg.texts().at(-1);
-    const values = card.split("\n").filter((line) => /^(Область|Ограничение|Поворот|Для кого): /.test(line));
+    const values = card.split("\n").filter((line) => INGREDIENT_LINE.test(line));
 
     assert.match(card, /^🎲 Искра\nОбласть: /);
     assert.match(card, /Сделать три идеи программ вокруг этой искры\? 1 генерация\.$/);

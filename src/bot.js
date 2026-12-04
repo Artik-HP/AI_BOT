@@ -161,7 +161,7 @@ function start() {
   const { registerTextHandler } = require("./handlers/text");
   const { registerPhotoHandler } = require("./handlers/photo");
   const { registerVoiceHandler } = require("./handlers/voice");
-  const { getSttModels } = require("./services/openrouter");
+  const { getSttModels, usageMeter } = require("./services/openrouter");
   const { flushMemory, getUserCount } = require("./services/memory");
   const {
     getAccountAssistantStatus,
@@ -208,6 +208,8 @@ function start() {
         uptimeSec: Math.round(process.uptime()),
         model: CONFIG.MODEL,
         visionModel: CONFIG.VISION_MODEL,
+        fallbackModels: CONFIG.OPENROUTER_FALLBACK_MODELS,
+        aiUsageToday: usageMeter.snapshot(),
         sttModels: getSttModels(),
         audioFallbackModel: CONFIG.AUDIO_FALLBACK_MODEL,
         users: getUserCount(),

@@ -8,11 +8,15 @@ const { reply } = require("../helpers/fakeOpenRouter");
 const { emptyData } = require("../../src/companion/store");
 const { IDEAS, inlineKeyboard, lastMessage, readStore, say, toolCalls, toolResults, userTurnOf } = require("../helpers/ideasChat");
 
-const LABELS = { Область: "domain", Ограничение: "constraint", Поворот: "twist", "Для кого": "audience" };
+// Every ingredient label of the catalog → its key (Spark Engine 2 has more than the first four).
+const LABELS = Object.fromEntries(Object.entries(require("../../src/ideas/catalog").SPARK_LABELS).map(([key, label]) => [label, key]));
+
+// A card line of any ingredient of the catalog ("Область: …", "Проблема: …", …).
+const INGREDIENT_LINE = new RegExp(`^(${Object.values(require("../../src/ideas/catalog").SPARK_LABELS).join("|")}): `);
 
 // { domain: "…", twist: "…" } from the lines of a spark card.
 function sparkOfCard(text) {
-  return Object.fromEntries(text.split("\n").map((line) => line.match(/^(Область|Ограничение|Поворот|Для кого): (.+)$/)).filter(Boolean)
+  return Object.fromEntries(text.split("\n").map((line) => line.match(/^([^:]+): (.+)$/)).filter((match) => match && LABELS[match[1]])
     .map(([, label, value]) => [LABELS[label], value]));
 }
 
@@ -69,7 +73,7 @@ test("Искра дня приходит в срок картой без AI; «�
 
     assert.equal(or.chatRequests().length, 1);
 
-    for (const line of card.split("\n").filter((entry) => /^(Область|Ограничение|Поворот|Для кого): /.test(entry))) {
+    for (const line of card.split("\n").filter((entry) => INGREDIENT_LINE.test(entry))) {
       assert.ok(userTurnOf(or).includes(line), `в запросе нет «${line}»`);
     }
   });

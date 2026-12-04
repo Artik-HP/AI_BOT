@@ -1,8 +1,12 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { SPARK_POOLS, TECHNIQUES } = require("../../src/ideas/catalog");
-const { SPARK_SHAPES, composeSpark, drawSparks } = require("../../src/ideas/spark");
-const { SPARK_CODE_PATTERN, decodeSpark, encodeSpark, encodeIndexes } = require("../../src/ideas/code");
+const { INGREDIENTS, SPARK_SHAPES, composeSpark, drawSparks } = require("../../src/ideas/spark");
+const { BODY_LENGTH, CODE_POOLS, SPARK_CODE_PATTERN, decodeSpark, encodeSpark, encodeIndexes } = require("../../src/ideas/code");
+
+// Indexes in card order (1-based, 0 = absent) from { ingredient: index }.
+const indexes = (places) => INGREDIENTS.map((name) => places[name] || 0);
+const CODE_SHAPE = new RegExp(`^[0-9][A-Za-z0-9_-]{${BODY_LENGTH + 2}}$`);
 const { systemRng } = require("../../src/companion/rules");
 const { fixedRng } = require("../helpers/companionFixtures");
 
@@ -13,7 +17,8 @@ test("код искры: короткий, только [A-Za-z0-9_-], начи�
       const technique = TECHNIQUES[seed % TECHNIQUES.length];
       const code = encodeSpark(spark, technique);
 
-      assert.match(code, /^[0-9][A-Za-z0-9_-]{7}$/);
+      assert.match(code, CODE_SHAPE);
+      assert.ok(code.length <= 16, "код короткий: его переписывают с телефона");
       assert.match(code, SPARK_CODE_PATTERN);
 
       const decoded = decodeSpark(code);
@@ -54,17 +59,17 @@ test("мусор и порча: неверный формат, изменённ�
     assert.equal(decodeSpark(swapped).ok, false, `изменён знак ${position}`);
   }
 
-  assert.deepEqual(decodeSpark(encodeIndexes([0, 1, 1, 0], 0)), { ok: false, error: "spark_code_invalid" }, "области нет");
-  assert.deepEqual(decodeSpark(encodeIndexes([1, 0, 0, 0], 0)), { ok: false, error: "spark_code_invalid" }, "один ингредиент");
-  assert.equal(decodeSpark(encodeIndexes([1, 1, 0, 0], 0)).ok, true, "два ингредиента — можно");
+  assert.deepEqual(decodeSpark(encodeIndexes(indexes({ constraint: 1, twist: 1 }), 0)), { ok: false, error: "spark_code_invalid" }, "области нет");
+  assert.deepEqual(decodeSpark(encodeIndexes(indexes({ domain: 1 }), 0)), { ok: false, error: "spark_code_invalid" }, "один ингредиент");
+  assert.equal(decodeSpark(encodeIndexes(indexes({ domain: 1, constraint: 1 }), 0)).ok, true, "два ингредиента — можно");
 });
 
 test("правка каталога делает старые коды недействительными: «от прежней версии» или «неверный», но никогда другая искра", () => {
   const spark = { domain: SPARK_POOLS.domains[1], twist: SPARK_POOLS.twists[2] };
   const code = encodeSpark(spark, TECHNIQUES[0]);
   const catalogs = [
-    { pools: { ...SPARK_POOLS, domains: [...SPARK_POOLS.domains, "новая область"] } },
-    { pools: { ...SPARK_POOLS, twists: [...SPARK_POOLS.twists].reverse() } },
+    { pools: { ...CODE_POOLS, domains: [...CODE_POOLS.domains, "новая область"] } },
+    { pools: { ...CODE_POOLS, twists: [...CODE_POOLS.twists].reverse() } },
     { techniques: [...TECHNIQUES.slice(1), TECHNIQUES[0]] }
   ];
 
@@ -75,5 +80,25 @@ test("правка каталога делает старые коды неде�
     assert.ok(["spark_code_outdated", "spark_code_invalid"].includes(decoded.error), decoded.error);
   }
 
-  assert.equal(decodeSpark(code, { pools: { ...SPARK_POOLS } }).ok, true, "тот же каталог — тот же код");
+  assert.equal(decodeSpark(code, { pools: { ...CODE_POOLS } }).ok, true, "тот же каталог — тот же код");
+});
+
+test("Spark Engine 2: у искры любого режима есть код; восьмизначные коды прежнего каталога — «от прежней версии»", () => {
+  const { MODE_POOLS } = require("../../src/ideas/catalog");
+  const sparks = [
+    { domain: MODE_POOLS.techDomains[0], constraint: MODE_POOLS.techConstraints.at(-1), level: SPARK_POOLS.levels.at(-1) },
+    { domain: MODE_POOLS.businessDomains.at(-1), twist: MODE_POOLS.businessTwists[3], audience: MODE_POOLS.businessAudiences.at(-1) },
+    { domain: SPARK_POOLS.domains[0], domain2: SPARK_POOLS.domains.at(-1), twist: MODE_POOLS.wildTwists.at(-1) },
+    { domain: SPARK_POOLS.domains[2], problem: SPARK_POOLS.problems.at(-1), resource: SPARK_POOLS.resources.at(-1) }
+  ];
+
+  for (const spark of sparks) {
+    const decoded = decodeSpark(encodeSpark(spark, TECHNIQUES.at(-1)));
+
+    assert.deepEqual(decoded.spark, spark);
+  }
+
+  for (const legacy of ["1A2b3C4d", "70000Kx_"]) {
+    assert.deepEqual(decodeSpark(legacy), { ok: false, error: "spark_code_outdated" }, legacy);
+  }
 });

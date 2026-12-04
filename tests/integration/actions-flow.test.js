@@ -162,7 +162,7 @@ test("кнопки карточки искры: «🔁 Поворот» меня
     const keyboard = lastKeyboard(tg);
 
     assert.equal(keyboard.text, card);
-    assert.deepEqual(keyboard.buttons.map((button) => button.text), ["🔁 Ограничение", "🔁 Поворот", "🔁 Для кого", "🌿 Проще", "🎯 Конкретнее"]);
+    assert.deepEqual(keyboard.buttons.map((button) => button.text), ["🔁 Ограничение", "🔁 Поворот", "🔁 Для кого", "🌿 Проще", "🎯 Конкретнее", "🧠 Глубже", "📦 Без AI"]);
 
     const { texts: [next, ideas] } = await pressAndWait(tg, 5605, keyboard, "🔁 Поворот", 2);
     const [before, after] = [cardSpark(card), cardSpark(next)];
@@ -175,7 +175,7 @@ test("кнопки карточки искры: «🔁 Поворот» меня
     assert.equal((await press(tg, 5605, keyboard, "🔁 Поворот")).text, "Кнопка устарела", "кнопки старой карточки погасли");
 
     await say(tg, 5605, "/spark проще", { count: 2 });
-    assert.deepEqual(lastKeyboard(tg).buttons.map((button) => button.text), ["🔁 Поворот", "➕ Для кого", "🌿 Проще", "🎯 Конкретнее"]);
+    assert.deepEqual(lastKeyboard(tg).buttons.map((button) => button.text), ["🔁 Поворот", "➕ Для кого", "🌿 Проще", "🎯 Конкретнее", "🧠 Глубже", "📦 Без AI"]);
 
     const { texts: [grown] } = await pressAndWait(tg, 5605, lastKeyboard(tg), "➕ Для кого", 2);
 

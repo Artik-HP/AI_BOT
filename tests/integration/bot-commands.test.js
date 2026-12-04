@@ -115,9 +115,9 @@ test("меню команд Telegram: публичные всем, полное 
     const publicMenu = calls.find((call) => !call.scope);
     const ownerMenu = calls.find((call) => call.scope);
 
-    assert.deepEqual(publicMenu.commands.map((entry) => entry.command), ["start", "idea", "spark", "word", "brainstorm", "ideas", "techniques", "menu", "help", "voice", "status", "reset", "style", "reminders", "daily", "login", "logout", "me", "export", "lab"]);
+    assert.deepEqual(publicMenu.commands.map((entry) => entry.command), ["start", "idea", "spark", "modes", "challenge", "word", "brainstorm", "ideas", "evolve", "combine", "project", "techniques", "menu", "help", "voice", "status", "reset", "style", "reminders", "daily", "login", "logout", "me", "export", "lab"]);
     assert.deepEqual(ownerMenu.scope, { type: "chat", chat_id: OWNER });
-    assert.equal(ownerMenu.commands.length, 42, "публичные команды плюс служебные владельца");
+    assert.equal(ownerMenu.commands.length, 47, "публичные команды плюс служебные владельца");
     assert.ok(ownerMenu.commands.some((entry) => entry.command === "account_preview"));
     assert.ok(ownerMenu.commands.some((entry) => entry.command === "account_unblock"));
     assert.ok(ownerMenu.commands.every((entry) => entry.description.length <= 256 && /^[a-z0-9_]{1,32}$/.test(entry.command)));

@@ -32,9 +32,9 @@ npm run check            # lint + test
 - `index.js` — вход; `src/bot.js` — сборка, Express, остановка.
 - `src/config.js` — окружение и валидация; `src/commands.js` — команды и меню.
 - `src/handlers/` — `text`, `voice`, `photo`, `guard` (допуск и лимиты).
-- `src/services/` — `telegram`, `openrouter`, `memory`, `access`, `accountAssistant`.
-- `src/utils/` — `logger`, `errors`, `redact`, `text`, `queue`, `ttlSet`, `safe`.
-- `src/ideas/` — генератор идей (характер по умолчанию): `prompt.md`, `catalog.js` (пулы искр, приёмы), `spark.js` (формы искры `SPARK_SHAPES`; новый ингредиент = пул в `SPARK_POOLS` + `INGREDIENT_POOLS` + подпись в `SPARK_LABELS`), `recent.js` (недавние искры чата: только память процесса), `bank.js`, `tools.js` (функции модели), `commands.js` (команды и кнопки: из него строятся меню Telegram, `/help` и сайт). `src/handlers/ideas.js` — их обработчики, `src/handlers/reply.js` — общий ответ ИИ (его использует и текстовый обработчик).
+- `src/services/` — `telegram`, `openrouter` (повторы с экспоненциальной паузой, резервные модели, учёт токенов), `usage` (счётчик токенов и дневной бюджет), `memory`, `access`, `accountAssistant`.
+- `src/utils/` — `logger`, `errors`, `redact`, `text`, `queue`, `ttlSet`, `safe`, `rateLimit` (окно запросов для `/api/*` сайта).
+- `src/ideas/` — генератор идей (характер по умолчанию): `prompt.md`, `catalog.js` (пулы искр, приёмы), `spark.js` (формы искры `SPARK_SHAPES`; новый ингредиент = пул в `SPARK_POOLS` + `INGREDIENT_POOLS` + подпись в `SPARK_LABELS`), `recent.js` (недавние искры чата: только память процесса), `modes.js` (режимы искры и хаос: пулы и веса форм; новый режим — запись в `SPARK_MODES`), `random.js` (seed-генератор), `local.js` (набросок без AI и шаблоны «идея → проект»), `code.js` (коды искр: индексы в базовых пулах плюс пулы режимов), `bank.js`, `tools.js` (функции модели), `commands.js` (команды и кнопки: из него строятся меню Telegram, `/help` и сайт). `src/handlers/ideas.js` — их обработчики, `src/handlers/reply.js` — общий ответ ИИ (его использует и текстовый обработчик).
 - `src/site.js` + `public/` — сайт на `/` и `GET /api/spark`. Только статика без секретов под строгим CSP: без инлайн-стилей и скриптов, без внешних адресов.
 - Функция модели добавляется в `HANDLERS` и в набор своего характера (`toolsFor` в `src/companion/tools.js`), её имя — в промпте этого характера: договор «промпт ↔ код» проверяют тесты. У каждого нового кода отказа должна быть подсказка модели: `hint` в ответе или запись в `src/companion/hints.js` (проверяет `tests/unit/companion-hints.test.js`).
 - `scripts/` — `userbot.js`, `create-telegram-session.js`.
@@ -43,3 +43,7 @@ npm run check            # lint + test
 ### Обязательные переменные
 
 `BOT_TOKEN` (вид `123456789:AAH...`) и `OPENROUTER_API_KEY`. Без них или с заглушками `validateConfig()` останавливает запуск и перечисляет все проблемы.
+
+### Документы модернизации
+
+`docs/SPARK_ENGINE.md` — архитектура «Искры»; `docs/AI_BOT_IMPROVEMENTS.md` — журнал изменений; `docs/NEXT_STEPS.md` — план; `docs/NEXT_PROMPT.md` — готовый промпт следующей сессии. Новая сессия начинается с `CLAUDE.md`.

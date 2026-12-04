@@ -23,7 +23,7 @@ test("idea_spark: описание функции перечисляет фор�
 
   assert.deepEqual(properties.shape.enum, SPARK_SHAPES.map((shape) => shape.name));
   assert.deepEqual(properties.technique.enum, TECHNIQUES.map((technique) => technique.id));
-  assert.deepEqual(properties.reroll.items.enum, ["domain", "constraint", "twist", "audience"]);
+  assert.deepEqual(properties.reroll.items.enum, ["domain", "domain2", "problem", "constraint", "resource", "twist", "audience", "level"]);
 });
 
 test("idea_spark: форма по заказу; неизвестная форма — invalid_arguments с подсказкой", () => {

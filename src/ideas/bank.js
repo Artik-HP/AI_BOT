@@ -16,7 +16,9 @@ const IDEA_LIMITS = {
   tags: 5,
   tagChars: 24,
   listMax: 20,
-  promptTitles: 5
+  promptTitles: 5,
+  // Idea Evolution: earlier versions kept per idea. Small on purpose: 200 ideas × 5 versions still fit the store.
+  versions: 5
 };
 
 const IDEA_STATUSES = ["new", "exploring", "done", "parked"];
@@ -72,6 +74,41 @@ function describeIdea(idea) {
   };
 }
 
+// Idea Evolution. Before the content of an idea changes (title, pitch, tags, next step; not the status), its previous
+// content is kept as a version: idea.rev counts the versions (1 = as first saved), idea.versions holds the last few
+// earlier ones, oldest first. A change that leaves the content as it was makes no version. Old ideas without these
+// fields are version 1 with no history: no migration is needed.
+const CONTENT_FIELDS = ["title", "pitch", "tags", "next"];
+
+function contentOf(idea) {
+  return { title: idea.title, pitch: idea.pitch, tags: [...idea.tags], next: idea.next || "" };
+}
+
+function sameContent(a, b) {
+  return CONTENT_FIELDS.every((field) => JSON.stringify(a[field] ?? "") === JSON.stringify(b[field] ?? ""));
+}
+
+// Call with the idea still unchanged and the content it is about to get.
+function keepVersion(idea, next, note) {
+  if (sameContent(contentOf(idea), { ...contentOf(idea), ...next })) {
+    return false;
+  }
+
+  const rev = idea.rev || 1;
+
+  idea.versions = [...(idea.versions || []), { rev, ...contentOf(idea), at: idea.updatedAt, ...(idea.note ? { note: idea.note } : {}) }]
+    .slice(-IDEA_LIMITS.versions);
+  idea.rev = rev + 1;
+
+  if (note) {
+    idea.note = note;
+  } else {
+    delete idea.note;
+  }
+
+  return true;
+}
+
 // Saving a title that is already in the bank (up to case, "ё" and punctuation) updates that idea instead of piling up
 // near-duplicates. The answer carries the idea as stored, so the model can confirm exactly what was kept.
 function addIdea(data, scope, { title, pitch, tags = [], next = "" }, now) {
@@ -83,6 +120,7 @@ function addIdea(data, scope, { title, pitch, tags = [], next = "" }, now) {
   const same = list.find((idea) => titleKey(idea.title) === titleKey(title));
 
   if (same) {
+    keepVersion(same, { pitch, tags: tags.length ? tags : same.tags, next: next || same.next });
     same.pitch = pitch;
     same.tags = tags.length ? tags : same.tags;
     same.next = next || same.next;
@@ -113,7 +151,8 @@ function cancelIdeaReminders(data, scope, ids) {
   return before - data.reminders.length;
 }
 
-function updateIdea(data, scope, id, changes, remove, now) {
+// `note` (optional) says why the content changed ("совет критика", "эволюция"): it is kept with the new version.
+function updateIdea(data, scope, id, changes, remove, now, note = "") {
   const list = data.ideas[scope] || [];
   const idea = list.find((entry) => entry.id === id);
 
@@ -139,12 +178,61 @@ function updateIdea(data, scope, id, changes, remove, now) {
     return fail("title_taken", { id: clash.id });
   }
 
-  for (const [field, value] of Object.entries(changes)) {
-    idea[field === "next_step" ? "next" : field] = value;
+  const fields = Object.fromEntries(Object.entries(changes).map(([field, value]) => [field === "next_step" ? "next" : field, value]));
+  const versioned = keepVersion(idea, Object.fromEntries(Object.entries(fields).filter(([field]) => CONTENT_FIELDS.includes(field))), note);
+
+  for (const [field, value] of Object.entries(fields)) {
+    idea[field] = value;
   }
 
   idea.updatedAt = now;
-  return ok({ id, updated: true, idea: describeIdea(idea) });
+  return ok({ id, updated: true, idea: describeIdea(idea), ...(versioned ? { version: idea.rev } : {}) });
+}
+
+// The history of one idea: the current version and the kept earlier ones, newest first.
+function historyOf(idea) {
+  const current = { rev: idea.rev || 1, ...contentOf(idea), at: idea.updatedAt, current: true, ...(idea.note ? { note: idea.note } : {}) };
+
+  return [current, ...(idea.versions || []).slice().reverse()];
+}
+
+// Brings an earlier version back. The content being replaced becomes a version itself, so a revert can be reverted.
+function revertIdea(data, scope, id, rev, now) {
+  const idea = (data.ideas[scope] || []).find((entry) => entry.id === id);
+
+  if (!idea) {
+    return fail("not_found", { id });
+  }
+
+  const target = (idea.versions || []).find((version) => version.rev === rev);
+
+  if (!target) {
+    return fail("version_not_found", { id, versions: (idea.versions || []).map((version) => version.rev) });
+  }
+
+  const clash = (data.ideas[scope] || []).find((entry) => entry !== idea && titleKey(entry.title) === titleKey(target.title));
+
+  if (clash) {
+    return fail("title_taken", { id: clash.id });
+  }
+
+  keepVersion(idea, contentOf(target), `возврат к версии ${rev}`);
+  Object.assign(idea, contentOf(target));
+  idea.updatedAt = now;
+  return ok({ id, reverted_to: rev, version: idea.rev, idea: describeIdea(idea) });
+}
+
+function historyFor(store, chatId, userId, id) {
+  const scope = scopeKey(chatId, userId);
+
+  return store.view((data) => {
+    const idea = data.ideas[scope]?.find((entry) => entry.id === id);
+    return idea ? { idea: describeIdea(idea), versions: historyOf(idea) } : null;
+  });
+}
+
+function revertFor(store, chatId, userId, id, rev, now = Date.now()) {
+  return store.change((data) => revertIdea(data, scopeKey(chatId, userId), id, rev, now));
 }
 
 // Newest first. With a query, ideas are ranked by how many of its words they contain and others are left out.
@@ -275,6 +363,10 @@ module.exports = {
   describeIdea,
   addIdea,
   updateIdea,
+  historyOf,
+  revertIdea,
+  historyFor,
+  revertFor,
   listIdeas,
   listFor,
   getFor,

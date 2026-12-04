@@ -97,6 +97,26 @@ function readList(env, name) {
     .filter(Boolean);
 }
 
+const MODEL_SLUG = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._:-]+$/;
+
+function readModelList(env, name, warn) {
+  const models = [];
+
+  for (const value of readList(env, name)) {
+    if (!MODEL_SLUG.test(value)) {
+      warn(`${name}: «${value}» не похоже на модель OpenRouter (вид автор/модель), пропущено`);
+    } else if (!models.includes(value)) {
+      models.push(value);
+    }
+  }
+
+  if (models.length > 3) {
+    warn(`${name}: больше трёх резервных моделей, используются первые три`);
+  }
+
+  return models.slice(0, 3);
+}
+
 function readIdList(env, name, warn) {
   return readList(env, name).filter((value) => {
     if (CHAT_ID_PATTERN.test(value)) {
@@ -204,6 +224,15 @@ function buildConfig(env = process.env, warn = logger.warn) {
     VISION_MODEL: readString(env, "OPENROUTER_VISION_MODEL", "openai/gpt-4o-mini", warn),
     OPENROUTER_BASE_URL: readUrl(env, "OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1", warn),
     OPENROUTER_MAX_TOKENS: readNumber(env, "OPENROUTER_MAX_TOKENS", 1500, warn, { min: 16, integer: true }),
+    // Chat models OpenRouter falls back to when the main one is down or refuses (its `models` routing). Only
+    // "автор/модель" slugs are kept; at most three.
+    OPENROUTER_FALLBACK_MODELS: readModelList(env, "OPENROUTER_FALLBACK_MODELS", warn),
+    // Retries of a failed chat request (network, 429, 5xx), with exponential backoff: 800 ms, 1.6 s, 3.2 s…
+    OPENROUTER_RETRIES: readNumber(env, "OPENROUTER_RETRIES", 1, warn, { min: 0, max: 4, integer: true }),
+    // Tokens the bot may spend on chat requests per UTC day; 0 = no limit. Counted in process memory (src/services/usage.js).
+    AI_DAILY_TOKEN_BUDGET: readNumber(env, "AI_DAILY_TOKEN_BUDGET", 0, warn, { min: 0, integer: true }),
+    // Requests per minute from one address to the website's /api/* (0 = no limit).
+    SITE_RATE_LIMIT_PER_MIN: readNumber(env, "SITE_RATE_LIMIT_PER_MIN", 60, warn, { min: 0, max: 100000, integer: true }),
     APP_URL: readString(env, "APP_URL", "http://localhost", warn),
     TELEGRAM_API_BASE_URL: readUrl(env, "TELEGRAM_API_BASE_URL", "https://api.telegram.org", warn),
 

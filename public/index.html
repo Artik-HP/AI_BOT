@@ -58,11 +58,28 @@
           <button class="chip" type="button" data-shape="minimal" aria-pressed="false">Свободнее · 2</button>
           <button class="chip" type="button" data-shape="maximal" aria-pressed="false">Конкретнее · 4</button>
         </div>
+        <div class="mode-picker">
+          <label class="field" for="mode">Режим
+            <select id="mode" name="mode">
+              {{MODE_OPTIONS}}
+            </select>
+          </label>
+          <label class="field" for="chaos">Хаос
+            <select id="chaos" name="chaos">
+              {{CHAOS_OPTIONS}}
+            </select>
+          </label>
+        </div>
+        <p class="field-hint" id="mode-hint"></p>
         <div class="spark-actions">
           <button class="button primary" type="button" id="roll">🎲 Бросить кости</button>
           <button class="button ghost" type="button" id="copy">Скопировать</button>
         </div>
         <p class="spark-note" id="spark-note" role="status" aria-live="polite"></p>
+        <details class="sketch" id="sketch-box" hidden>
+          <summary>📦 Набросок без AI</summary>
+          <p class="sketch-text" id="sketch"></p>
+        </details>
         <noscript><p class="spark-note">Чтобы бросать кости на сайте, включи JavaScript. В Telegram искры работают и без него.</p></noscript>
       </section>
     </section>

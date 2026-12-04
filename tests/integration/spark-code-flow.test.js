@@ -31,7 +31,7 @@ test("/spark <код>: именно эта искра и приём, запис�
     assert.notEqual(rerolled.twist, SPARK.twist);
 
     const requests = or.chatRequests().length;
-    const broken = `${CODE.slice(0, 7)}${CODE[7] === "A" ? "B" : "A"}`;
+    const broken = `${CODE.slice(0, -1)}${CODE.at(-1) === "A" ? "B" : "A"}`;
 
     assert.deepEqual(await say(tg, 5701, `/spark ${broken}`), ["Код искры не подошёл: проверь, что он скопирован целиком. Новая искра: /spark."]);
     assert.equal(or.chatRequests().length, requests, "случайная искра вместо кода не бросается, модель не спрашивается");

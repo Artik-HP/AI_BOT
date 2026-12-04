@@ -20,6 +20,7 @@ const ERROR_HINTS = {
   no_previous_spark: "This chat has no recent single spark to change. Call idea_spark without reroll.",
   reroll_takes_no_count_or_shape: "Call idea_spark either with reroll alone, or with count or shape and no reroll.",
   invalid_id: "The id is the 8-character code from idea_save or idea_list.",
+  version_not_found: "No such earlier version of this idea: the answer lists the versions that exist.",
   nothing_to_change: "Pass at least one field to change, or delete=true.",
   title_taken: "Another idea already has this title (its id is given). Choose another title or change that idea.",
   too_many_ideas: "Ask the person which ideas to delete or mark as done.",

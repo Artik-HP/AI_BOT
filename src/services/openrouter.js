@@ -1,5 +1,7 @@
+const crypto = require("crypto");
 const axios = require("axios");
 const CONFIG = require("../config");
+const { createUsageMeter } = require("./usage");
 const { checkContext } = require("./auth");
 const logger = require("../utils/logger");
 const { ApiError, describeError, isTransientError, toSafeError } = require("../utils/errors");
@@ -21,7 +23,12 @@ const {
 const FATAL_STT_STATUSES = new Set([401, 402, 403, 413]);
 const RETRY_DELAY_MS = 800;
 const MAX_RETRY_AFTER_MS = 3000;
+const MAX_BACKOFF_MS = 8000;
+const BACKOFF_JITTER_MS = 250;
 const REQUEST_TIMEOUT_MS = 60000;
+
+// Tokens spent on chat requests today and the optional daily budget (AI_DAILY_TOKEN_BUDGET): src/services/usage.js.
+const usageMeter = createUsageMeter({ budget: () => CONFIG.AI_DAILY_TOKEN_BUDGET });
 
 function buildHeaders() {
   return {
@@ -36,14 +43,29 @@ function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function getRetryDelayMs(error) {
+// Retry-After from the provider wins (capped); otherwise exponential backoff (800 ms, 1.6 s, 3.2 s … up to 8 s) with
+// a little random jitter, so that many chats hit by one outage do not retry in the same millisecond.
+function getRetryDelayMs(error, attempt = 0, jitter = () => crypto.randomInt(0, BACKOFF_JITTER_MS + 1)) {
   const retryAfterSeconds = Number(error?.response?.headers?.["retry-after"]);
 
   if (Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0) {
     return Math.min(retryAfterSeconds * 1000, MAX_RETRY_AFTER_MS);
   }
 
-  return RETRY_DELAY_MS;
+  return Math.min(RETRY_DELAY_MS * 2 ** Math.max(0, attempt), MAX_BACKOFF_MS) + jitter();
+}
+
+// The chat model with its fallbacks: OpenRouter tries the next model of `models` when the first one is down,
+// rate-limited or refuses (model routing). Without OPENROUTER_FALLBACK_MODELS the request stays exactly as before.
+function withFallbackModels(body) {
+  const fallbacks = (CONFIG.OPENROUTER_FALLBACK_MODELS || []).filter((model) => model !== body.model);
+
+  return fallbacks.length ? { ...body, models: [body.model, ...fallbacks] } : body;
+}
+
+// Counts the tokens of a chat answer (never its text) for /health/details and the daily budget.
+function recordUsage(body, data) {
+  usageMeter.record(typeof data?.model === "string" ? data.model : body.model, data?.usage);
 }
 
 // OpenRouter may answer HTTP 200 with an {"error": ...} body when the upstream provider failed.
@@ -67,6 +89,10 @@ function assertNoProviderError(data, hasTools) {
 
 // Every failure leaves this function as an ApiError without the request (and its Authorization header).
 async function postJson(pathname, body, { timeout = REQUEST_TIMEOUT_MS, retries = 0, maxBytes = Infinity } = {}) {
+  if (pathname === "/chat/completions") {
+    usageMeter.assertBudget();
+  }
+
   for (let attempt = 0; ; attempt += 1) {
     checkContext();
     try {
@@ -79,12 +105,17 @@ async function postJson(pathname, body, { timeout = REQUEST_TIMEOUT_MS, retries 
 
       checkContext();
       assertNoProviderError(response.data, Boolean(body.tools?.length));
+
+      if (pathname === "/chat/completions") {
+        recordUsage(body, response.data);
+      }
+
       return response.data;
     } catch (error) {
       checkContext();
       if (attempt < retries && isTransientError(error)) {
         logger.warn(`OpenRouter ${pathname} failed, retrying:`, error);
-        await delay(getRetryDelayMs(error));
+        await delay(getRetryDelayMs(error, attempt));
         continue;
       }
 
@@ -112,7 +143,7 @@ function extractMessageText(content) {
 }
 
 async function requestAICompletion(messages, options = {}) {
-  const data = await postJson("/chat/completions", {
+  const data = await postJson("/chat/completions", withFallbackModels({
     model: options.model || CONFIG.MODEL,
     messages,
     temperature: 1.05,
@@ -120,9 +151,9 @@ async function requestAICompletion(messages, options = {}) {
     frequency_penalty: 0.45,
     presence_penalty: 0.35,
     max_tokens: options.maxTokens || CONFIG.OPENROUTER_MAX_TOKENS
-  }, {
+  }), {
     timeout: options.timeout || REQUEST_TIMEOUT_MS,
-    retries: 1
+    retries: CONFIG.OPENROUTER_RETRIES
   });
 
   return dedupeRepeatedReply(extractMessageText(data?.choices?.[0]?.message?.content));
@@ -195,9 +226,9 @@ async function requestToolCompletion(messages, options = {}) {
     body.tool_choice = options.toolChoice || "auto";
   }
 
-  const data = await postJson("/chat/completions", body, {
+  const data = await postJson("/chat/completions", withFallbackModels(body), {
     timeout: options.timeout || REQUEST_TIMEOUT_MS,
-    retries: 1
+    retries: CONFIG.OPENROUTER_RETRIES
   });
   const choice = data?.choices?.[0];
   const message = choice?.message || {};
@@ -319,12 +350,14 @@ async function askAIWithImage(chatId, text, image, from) {
   return aiReply;
 }
 
+// Only models listed in OpenRouter's own speech-to-text guide (checked 2026-11): unknown slugs cost a failed request
+// each before the working one is reached. OPENROUTER_STT_MODEL still accepts any model and goes first.
 function getSttModels() {
   const models = [
     CONFIG.STT_MODEL,
-    "mistralai/voxtral-mini-transcribe",
-    "openai/gpt-4o-mini-transcribe",
     "openai/whisper-large-v3-turbo",
+    "openai/whisper-large-v3",
+    "openai/gpt-4o-transcribe",
     "openai/whisper-1"
   ];
 
@@ -580,6 +613,9 @@ async function draftAccountReply(chatId, text, senderProfile = {}, options = {})
 }
 
 module.exports = {
+  usageMeter,
+  getRetryDelayMs,
+  withFallbackModels,
   requestLabCompletion,
   requestToolCompletion,
   requestAICompletion,

@@ -138,6 +138,14 @@ p { margin: 0; }
 .chip:hover { color: var(--ink); }
 .chip[aria-pressed="true"] { border-color: var(--accent); background: var(--slot); color: var(--ink); }
 .chip:disabled { cursor: progress; }
+.mode-picker { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-top: 14px; }
+.field { display: grid; gap: 4px; font: 600 0.8rem/1.2 var(--sans); color: var(--muted); }
+.field select { width: 100%; min-height: 40px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); color: var(--ink); font: 500 0.95rem/1.2 var(--sans); }
+.field-hint { min-height: 1.3em; margin-top: 6px; font-size: 0.85rem; color: var(--muted); }
+.sketch { margin-top: 14px; border: 1px dashed var(--line); border-radius: 12px; padding: 10px 14px; background: var(--slot); }
+.sketch[hidden] { display: none; }
+.sketch summary { cursor: pointer; font-weight: 600; }
+.sketch-text { margin: 10px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.92rem; }
 .spark-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 20px; }
 .spark-note { min-height: 1.4em; margin-top: 12px; font-size: 0.92rem; color: var(--muted); }
 

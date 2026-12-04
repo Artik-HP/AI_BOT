@@ -2,7 +2,7 @@ process.env.LOG_LEVEL = "silent";
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { SPARK_POOLS, TECHNIQUES } = require("../../src/ideas/catalog");
+const { SPARK_POOLS, DOMAIN_CATEGORIES, TECHNIQUES } = require("../../src/ideas/catalog");
 const {
   INGREDIENT_POOLS,
   INGREDIENTS,
@@ -34,8 +34,13 @@ test("форма по заказу: именно её состав и ни од�
     const rng = recordingRng();
     const spark = composeSpark(SPARK_POOLS, rng, { shape: shape.name });
 
+    // The second area of a crossing is drawn from the areas of other groups only.
+    const range = (ingredient) => (ingredient === "domain2"
+      ? SPARK_POOLS.domains.filter((value) => value !== spark.domain && DOMAIN_CATEGORIES[value] !== DOMAIN_CATEGORIES[spark.domain]).length
+      : SPARK_POOLS[INGREDIENT_POOLS[ingredient]].length);
+
     assert.deepEqual(Object.keys(spark), shape.ingredients, shape.name);
-    assert.deepEqual(rng.calls, shape.ingredients.map((ingredient) => [0, SPARK_POOLS[INGREDIENT_POOLS[ingredient]].length - 1]), `${shape.name}: только броски ингредиентов`);
+    assert.deepEqual(rng.calls, shape.ingredients.map((ingredient) => [0, range(ingredient) - 1]), `${shape.name}: только броски ингредиентов`);
   }
 
   assert.deepEqual(SHAPE_NAMES, SPARK_SHAPES.map((shape) => shape.name));

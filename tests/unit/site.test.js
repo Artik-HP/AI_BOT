@@ -76,7 +76,7 @@ test("/api/spark: код искры разбирается в ту же искр
 
     const bare = await (await plain.get("/api/spark?shape=minimal")).json();
 
-    assert.match(bare.code, /^[0-9][A-Za-z0-9_-]{7}$/);
+    assert.match(bare.code, require("../../src/ideas/code").SPARK_CODE_PATTERN);
     assert.equal(Object.hasOwn(bare, "link"), false);
   } finally {
     await withLink.close();
