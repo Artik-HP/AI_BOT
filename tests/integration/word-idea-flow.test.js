@@ -68,3 +68,21 @@ test("/word: платформа и слово сразу, только плат�
     assert.match(userTurnOf(or), /кофе/, "слово из /word пришло вместе с кнопкой");
   });
 });
+
+test("после выбора платформы её название можно использовать как слово или начало темы", async () => {
+  await withApp({ env: IDEAS }, async ({ tg, or }) => {
+    or.chat = () => reply("Идея: приложение");
+    const prompts = [];
+
+    for (const topic of ["Android", "Android   виджет"]) {
+      assert.match((await say(tg, 5703, "/word windows"))[0], /Платформа: Windows 10\/11/);
+      await say(tg, 5703, topic);
+      prompts.push(userTurnOf(or).split("\n").slice(0, 2));
+    }
+
+    assert.deepEqual(prompts, [
+      ["🔤 Идея по слову для Windows 10/11.", "Слово: Android"],
+      ["🔤 Идея по слову для Windows 10/11.", "Слово: Android виджет"]
+    ]);
+  });
+});

@@ -15,7 +15,7 @@ const { STATUS_NAMES, bankStatusLine, renderIdeaCard } = require("../ideas/rende
 const { sparkHistory } = require("../ideas/recent");
 const { INGREDIENTS, formatSpark, formatTechnique, labelOf, techniqueById } = require("../ideas/spark");
 const { SPARK_CODE_PATTERN, decodeSpark } = require("../ideas/code");
-const { ASK_PLATFORM, PLATFORMS, askWord, parseWordArgument, wordRequest, wordWaits } = require("../ideas/word");
+const { ASK_PLATFORM, PLATFORMS, askWord, cleanWord, parseWordArgument, wordRequest, wordWaits } = require("../ideas/word");
 const { actions, callbackMessage, clearKeyboard } = require("./actions");
 const { withMessageAuth } = require("../services/auth");
 const { getPersona } = require("../services/memory");
@@ -457,7 +457,7 @@ function createIdeaCommands({ bot, keyboard, rng = systemRng, store = getStore, 
     async wordReply(msg, text) {
       const chatId = msg.chat.id;
       const platform = waits.take(chatId, msg.from?.id ?? chatId);
-      const typed = parseWordArgument(text).word;
+      const typed = cleanWord(text);
 
       if (!platform || !typed) {
         return false;

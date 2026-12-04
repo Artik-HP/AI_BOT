@@ -109,6 +109,7 @@ module.exports = {
   ASK_PLATFORM,
   MAX_WORD_CHARS,
   askWord,
+  cleanWord,
   parseWordArgument,
   wordRequest,
   createWordWaits,
