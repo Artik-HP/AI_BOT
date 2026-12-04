@@ -96,3 +96,34 @@ test("ограничение частоты: окно на адрес, Retry-Aft
   assert.ok(limiter.size <= 4);
   assert.equal(createRateLimiter({ limit: 0 }).take("x").ok, true);
 });
+
+test("учёт токенов: ответ провайдера засчитывается, даже если сессия кончилась, пока модель думала (ревью Codex)", async () => {
+  const fs = require("fs");
+  const os = require("os");
+  const path = require("path");
+  const { FakeOpenRouter, TEST_OPENROUTER_KEY } = require("../helpers/fakeOpenRouter");
+  const or = await new FakeOpenRouter().start();
+
+  try {
+    const router = loadFresh("services/openrouter", {
+      MEMORY_FILE: path.join(fs.mkdtempSync(path.join(os.tmpdir(), "aibot-usage-")), "memory.json"),
+      OPENROUTER_API_KEY: TEST_OPENROUTER_KEY, OPENROUTER_BASE_URL: or.baseUrl, MEMORY_SAVE_DEBOUNCE_MS: "60000", LOG_LEVEL: "silent"
+    });
+    // The same fresh copy of auth that this openrouter module uses: valid when the request starts, revoked after.
+    const authModule = require("../../src/services/auth");
+    let checks = 0;
+
+    authModule.auth.valid = () => {
+      checks += 1;
+      return checks === 1;
+    };
+    or.chat = () => ({ status: 200, body: { choices: [{ message: { role: "assistant", content: "ответ" } }], usage: { prompt_tokens: 15, completion_tokens: 5, total_tokens: 20 } } });
+
+    await assert.rejects(authModule.runWithLease({ userId: 1 }, () => router.requestAICompletion([{ role: "user", content: "hi" }])), (error) => error.code === "AUTH_REQUIRED");
+    assert.equal(router.usageMeter.snapshot().totalTokens, 20, "оплаченный ответ посчитан");
+    assert.equal(router.usageMeter.snapshot().requests, 1);
+  } finally {
+    require("../../src/services/memory").closeMemory?.();
+    await or.stop();
+  }
+});

@@ -122,8 +122,13 @@ function shapeNamed(name) {
   return shape;
 }
 
+// A second area needs a pool with at least two different areas; any other ingredient needs a non-empty pool.
 function hasPool(pools, ingredient) {
   const list = pools[INGREDIENT_POOLS[ingredient]];
+
+  if (ingredient === "domain2") {
+    return Array.isArray(list) && new Set(list).size >= 2;
+  }
 
   return Array.isArray(list) && list.length > 0;
 }
@@ -204,6 +209,11 @@ function composeSpark(pools, rng, { shape, avoid = NOTHING_AVOIDED, weights } = 
     }
 
     spark[ingredient] = pickAllowed(list, rng, avoid, forbidden);
+  }
+
+  // A crossing that found no second area (a trimmed pool of one group) may leave a single ingredient: refuse it.
+  if (Object.keys(spark).length < 2) {
+    throw new Error("SPARK_POOLS_TOO_SMALL");
   }
 
   return spark;

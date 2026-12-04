@@ -103,13 +103,13 @@ async function postJson(pathname, body, { timeout = REQUEST_TIMEOUT_MS, retries 
         maxBodyLength: Infinity
       });
 
-      checkContext();
-      assertNoProviderError(response.data, Boolean(body.tools?.length));
-
+      // The provider has answered and billed the request: count it even if the session ends right now.
       if (pathname === "/chat/completions") {
         recordUsage(body, response.data);
       }
 
+      checkContext();
+      assertNoProviderError(response.data, Boolean(body.tools?.length));
       return response.data;
     } catch (error) {
       checkContext();

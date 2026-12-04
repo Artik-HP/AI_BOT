@@ -142,9 +142,11 @@ function clampChaos(value, fallback = 1) {
 // chaos 2 on for modes that keep the base twists, and the shape weights (the mode's own over the chaos level's).
 function profileFor(mode, chaos) {
   const level = clampChaos(chaos, mode.chaos);
-  const pools = { ...SPARK_POOLS, ...(mode.pools ? mode.pools(level) : {}) };
+  const own = mode.pools ? mode.pools(level) : {};
+  const pools = { ...SPARK_POOLS, ...own };
 
-  if (!mode.pools && level >= 2) {
+  // Wild twists come with chaos for every mode that keeps the base twists (tech replaces only areas and constraints).
+  if (!Object.hasOwn(own, "twists") && level >= 2) {
     pools.twists = level >= 3 ? MODE_POOLS.wildTwists : [...SPARK_POOLS.twists, ...MODE_POOLS.wildTwists];
   }
 

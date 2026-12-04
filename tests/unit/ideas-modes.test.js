@@ -159,3 +159,25 @@ test("коды искр: искра любого режима и любого х
 
   assert.ok(TECHNIQUES.length > 0);
 });
+
+test("урезанные пулы и скрещивание: искра из одного ингредиента не выходит никогда (регрессия CI, Node 24)", () => {
+  // One area: nothing to cross with, and no other pool — the old code returned { domain: "x" } when "cross" was drawn.
+  assert.throws(() => composeSpark({ domains: ["x"] }, systemRng, { shape: "cross" }), /SPARK_POOLS_TOO_SMALL/);
+  // Two areas of one group: the second area is forbidden, nothing else to draw.
+  assert.throws(() => composeSpark({ domains: ["кофейня", "семейный ужин"] }, systemRng, { shape: "cross" }), /SPARK_POOLS_TOO_SMALL/);
+
+  for (let index = 0; index < 300; index += 1) {
+    assert.throws(() => drawSparks(systemRng, { pools: { domains: ["x"] } }), /SPARK_POOLS_TOO_SMALL/);
+  }
+});
+
+test("хаос в режиме со своими пулами: странные повороты приходят, если режим не заменяет повороты (ревью Codex)", () => {
+  const tech = modeById("tech");
+
+  assert.deepEqual(profileFor(tech, 1).pools.twists, SPARK_POOLS.twists);
+  assert.ok(MODE_POOLS.wildTwists.every((twist) => profileFor(tech, 2).pools.twists.includes(twist)), "смело — странные вперемешку");
+  assert.ok(SPARK_POOLS.twists.every((twist) => profileFor(tech, 2).pools.twists.includes(twist)));
+  assert.deepEqual(profileFor(tech, 3).pools.twists, MODE_POOLS.wildTwists, "безумно — только странные");
+  assert.deepEqual(profileFor(tech, 3).pools.domains, MODE_POOLS.techDomains, "области режима остаются");
+  assert.ok(profileFor(modeById("business"), 3).pools.twists.includes(MODE_POOLS.businessTwists[0]), "бизнес решает про повороты сам");
+});

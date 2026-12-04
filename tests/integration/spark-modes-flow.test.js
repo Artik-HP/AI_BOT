@@ -231,3 +231,48 @@ test("сайт: /api/spark принимает режим, хаос и seed; с �
     }
   });
 });
+
+test("два /evolve подряд: вторая эволюция видит версию, сохранённую первой; без функций банка модель не обещает сохранить (ревью Codex)", async () => {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "aibot-evolve2-")), "store.json");
+  const idea = { id: "0000000f", title: "Кофейня-игра", pitch: "Очередь превращается в викторину.", tags: [], next: "", status: "new", createdAt: 1, updatedAt: 1 };
+
+  fs.writeFileSync(file, JSON.stringify({ ...emptyData(), ideas: { "5809:5809": [idea] } }));
+
+  await withApp({ env: { ...IDEAS, COMPANION_FILE: file } }, async ({ tg, or }) => {
+    const evolveRequests = [];
+
+    or.chat = (record) => {
+      const last = record.body.messages.at(-1);
+
+      if (last.role === "tool") {
+        return reply(`сохранил ${evolveRequests.length}`);
+      }
+
+      evolveRequests.push(last.content);
+      return { status: 200, body: { choices: [{ finish_reason: "tool_calls", message: { role: "assistant", content: null, tool_calls: [{ id: `c${evolveRequests.length}`, type: "function", function: { name: "idea_update", arguments: JSON.stringify({ id: "0000000f", pitch: `Викторина, улучшение номер ${evolveRequests.length}.`, change_note: "эволюция" }) } }] } }] } };
+    };
+
+    const before = tg.texts().length;
+
+    tg.message({ chatId: 5809, text: "/evolve 0000000f" });
+    tg.message({ chatId: 5809, text: "/evolve 0000000f" });
+    await tg.waitFor(() => tg.texts().length >= before + 2, 15000, "две эволюции");
+    await tg.quiet(200);
+
+    assert.equal(evolveRequests.length, 2);
+    assert.match(evolveRequests[0], /Суть: Очередь превращается в викторину\./);
+    assert.match(evolveRequests[1], /Суть: Викторина, улучшение номер 1\./, "вторая эволюция — от версии первой");
+    assert.match((await say(tg, 5809, "/ideas history 0000000f"))[0], /▶️ сейчас версия 3/);
+
+    // Another character has no bank functions: the model is told it cannot save and how to get saving back.
+    or.chat = () => reply("улучшение без сохранения");
+    await say(tg, 5809, "/style собеседник");
+    assert.deepEqual(await say(tg, 5809, "/evolve 0000000f"), ["улучшение без сохранения"]);
+
+    const request = userTurnOf(or);
+
+    assert.match(request, /^🧬 Эволюция идеи\./);
+    assert.doesNotMatch(request, /вызови idea_update/);
+    assert.match(request, /\/style идеи/);
+  });
+});

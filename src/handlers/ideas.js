@@ -183,9 +183,10 @@ function sameSpark(a, b) {
   return Boolean(a && b) && INGREDIENTS.every((name) => a[name] === b[name]);
 }
 
-// Also false while the provider refuses functions for this model (engine.js blocks them for ten minutes): the model
-// could not reroll then, and the hint would promise what cannot happen.
-function canReroll(chatId) {
+// True when the model can use the idea functions here (reroll a spark, save a version): the ideas character with the
+// bank on. Also false while the provider refuses functions for this model (engine.js blocks them for ten minutes):
+// the hint or the instruction would promise what cannot happen.
+function ideaToolsReady(chatId) {
   return BANK_ENABLED && getPersona(chatId) === "ideas" && !toolsBlocked(CONFIG.MODEL);
 }
 
@@ -347,22 +348,28 @@ function projectRequest(idea, kind) {
   return [`${PROJECT_KINDS[kind].heading}.`, ideaBlock(idea), PROJECT_KINDS[kind].ask, "Никаких выдуманных цифр и фактов: где нужна цифра, напиши, как её узнать."].join("\n");
 }
 
-function evolveRequest(idea) {
+// Without the bank functions (another character, or the provider refuses tools) the model cannot save: it is told so
+// and only proposes, and the person learns how to get the saving back, instead of a promise that silently fails.
+const NO_SAVE = "Сохранить результат ты сейчас не можешь: функций банка в этом характере нет. В конце одной строкой подскажи человеку, что сохранять версии умеет характер «идеи» (/style идеи).";
+
+function evolveRequest(idea, { canSave = true } = {}) {
   return [
     "🧬 Эволюция идеи.",
     ideaBlock(idea),
     "Улучши эту идею, сохранив её ядро: найди главную слабость, предложи улучшенную версию (название и суть до трёх предложений) и одной строкой перечисли, что изменилось и почему.",
-    `Затем сохрани улучшенную версию в банк: вызови idea_update с id ${idea.id}, новым title и pitch и change_note «эволюция». Прежняя версия останется в истории: /ideas history ${idea.id}.`
+    canSave
+      ? `Затем сохрани улучшенную версию в банк: вызови idea_update с id ${idea.id}, новым title и pitch и change_note «эволюция». Прежняя версия останется в истории: /ideas history ${idea.id}.`
+      : NO_SAVE
   ].join("\n");
 }
 
-function combineRequest(first, second) {
+function combineRequest(first, second, { canSave = true } = {}) {
   return [
     "🧪 Комбинация идей.",
     ideaBlock(first),
     ideaBlock(second),
     "Скрести эти две идеи в одну новую: что берём из первой, что из второй, название и суть до трёх предложений, первый шаг на 15 минут. Если честно не скрещиваются — так и скажи и предложи ближайшую удачную пару.",
-    "Получилось — сохрани результат как новую идею через idea_save с тегом «скрещивание»."
+    canSave ? "Получилось — сохрани результат как новую идею через idea_save с тегом «скрещивание»." : NO_SAVE
   ].join("\n");
 }
 
@@ -480,7 +487,7 @@ function createIdeaCommands({ bot, keyboard, rng = systemRng, store = getStore, 
       const [first] = drawn.sparks;
       const rows = sparkRows(first, topic, { mode: mode.id, chaos: chaos === undefined ? undefined : profile.chaos });
       const keyboard = actions.create({ chatId, userId: msg.from?.id ?? chatId, kind: "spark", rows });
-      const card = renderSparkCard(first, drawn.technique, { rerollHint: canReroll(chatId), mode, chaos: profile.chaos, code: sparkCodeOf(first, drawn.technique) });
+      const card = renderSparkCard(first, drawn.technique, { rerollHint: ideaToolsReady(chatId), mode, chaos: profile.chaos, code: sparkCodeOf(first, drawn.technique) });
       const sent = await trySendMessage(bot, chatId, card, { reply_markup: keyboard.markup });
 
       if (sent) {
@@ -531,6 +538,9 @@ function createIdeaCommands({ bot, keyboard, rng = systemRng, store = getStore, 
     }
 
     const read = (code) => (code ? bank.getFor(store(), chatId, userId, code) : null);
+    // The request is built when the model's task starts, from the ideas as they are then: a second /evolve queued
+    // behind the first one improves the version the first one saved, not the stale text read before it.
+    const ask = (build, fallback) => answerWithAi(bot, msg, () => (messageAuthorized(msg) ? build() : null), fallback ? { fallback } : {});
 
     if (kind === "combine") {
       const [first, second] = argument.split(/[\s,+]+/).filter(Boolean).map(bank.normalizeId);
@@ -541,7 +551,11 @@ function createIdeaCommands({ bot, keyboard, rng = systemRng, store = getStore, 
       } else if (ideas.some((idea) => !idea)) {
         await send(chatId, "Не нашёл одну из идей: проверь коды в /ideas.");
       } else {
-        answerWithAi(bot, msg, combineRequest(...ideas));
+        ask(() => {
+          const fresh = [read(first), read(second)];
+
+          return fresh.every(Boolean) ? combineRequest(...fresh, { canSave: ideaToolsReady(chatId) }) : null;
+        });
       }
 
       return;
@@ -555,9 +569,17 @@ function createIdeaCommands({ bot, keyboard, rng = systemRng, store = getStore, 
     } else if (!idea) {
       await send(chatId, "Идеи с таким кодом нет. Коды — в /ideas.");
     } else if (kind === "evolve") {
-      answerWithAi(bot, msg, evolveRequest(idea));
+      ask(() => {
+        const fresh = read(code);
+
+        return fresh ? evolveRequest(fresh, { canSave: ideaToolsReady(chatId) }) : null;
+      });
     } else {
-      answerWithAi(bot, msg, projectRequest(idea, projectKind), { fallback: () => localProject(idea, projectKind) });
+      ask(() => {
+        const fresh = read(code);
+
+        return fresh ? projectRequest(fresh, projectKind) : null;
+      }, () => localProject(read(code) || idea, projectKind));
     }
   }
 
