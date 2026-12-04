@@ -9,6 +9,18 @@ const { waitFor } = require("../helpers/freshModules");
 const TOKEN_SECRET_PART = TEST_BOT_TOKEN.split(":")[1];
 const BLOCKED = "Forbidden: bot was blocked by the user";
 
+test("storage safety: second app exits cleanly while the original owner remains healthy", async () => {
+  await withApp({}, async ({ tg, or, app }) => {
+    const second = await launchApp({ tg, or, env: { MEMORY_FILE: app.memoryFile } });
+    try {
+      assert.equal((await second.waitForExit()).code, 1);
+      assert.match(second.output(), /Storage is owned by process/);
+      assert.ok(!/\n\s+at /.test(second.output()), "startup rejection should not print an uncaught stack");
+      assert.equal((await app.http("/health")).status, 200);
+    } finally { await second.stop(); }
+  });
+});
+
 test("пользователь заблокировал бота: процесс жив, остальные получают ответы (F003, было: падение с кодом 1)", async () => {
   await withApp({}, async ({ tg, app }) => {
     tg.failNext("sendMessage", 403, BLOCKED);
@@ -60,7 +72,7 @@ test("в логах нет ни токена бота, ни ключа OpenRoute
   });
 });
 
-test("тексты сообщений по умолчанию не попадают в лог; LOG_MESSAGES=true включает их (F007)", async () => {
+test("LOG_MESSAGES включает события, а тексты сообщений не попадают в лог (F007)", async () => {
   await withApp({}, async ({ tg, or, app }) => {
     or.chat = () => reply("ответ-из-модели-XYZ");
     tg.message({ chatId: 5007, text: "секретная-фраза-пользователя-123" });
@@ -76,8 +88,9 @@ test("тексты сообщений по умолчанию не попада�
     tg.message({ chatId: 5008, text: "фраза-для-отладки-456" });
     await tg.waitFor(() => tg.texts().length >= 1, 8000, "ответ");
 
-    assert.match(app.output(), /\[in\].*фраза-для-отладки-456/);
-    assert.match(app.output(), /\[out\].*ответ-из-модели-XYZ/);
+    assert.match(app.output(), /\[in\].*5008/);
+    assert.match(app.output(), /\[out\].*5008/);
+    assert.doesNotMatch(app.output(), /фраза-для-отладки-456|ответ-из-модели-XYZ/);
   });
 });
 
@@ -133,7 +146,7 @@ test("SIGTERM: код 143, память сброшена на диск, опро
     assert.equal(fs.existsSync(app.memoryFile), false, "дебаунс ещё не сработал");
 
     const started = Date.now();
-    app.terminate();
+    app.signal("SIGTERM");
     const exit = await app.waitForExit(10000);
 
     assert.ok(exit, "процесс не завершился");
@@ -155,10 +168,24 @@ test("SIGTERM во время обработки: ответ ещё успева
     or.chat = () => ({ ...reply("успел ответить"), delayMs: 600 });
     tg.message({ chatId: 5011, text: "долгий вопрос" });
     await tg.waitFor(() => or.chatRequests().length >= 1, 8000, "запрос ушёл");
-    app.terminate();
+    app.signal("SIGTERM");
     await app.waitForExit(10000);
 
     assert.deepEqual(tg.texts(), ["успел ответить"]);
+  });
+});
+
+test("control audit: repeated SIGINT drains accepted work and saves memory", async () => {
+  await withApp({ env: { MEMORY_SAVE_DEBOUNCE_MS: "60000" } }, async ({ tg, or, app }) => {
+    or.chat = () => ({ ...reply("drained on SIGINT"), delayMs: 200 });
+    tg.message({ chatId: 5012, text: "accepted before SIGINT" });
+    await tg.waitFor(() => or.chatRequests().length > 0);
+    app.signal("SIGINT");
+    app.signal("SIGINT");
+    const exited = await app.waitForExit();
+    assert.equal(exited.code, 130);
+    assert.deepEqual(tg.texts(), ["drained on SIGINT"]);
+    assert.equal(JSON.parse(fs.readFileSync(app.memoryFile, "utf8"))["5012"].messages.length, 2);
   });
 });
 

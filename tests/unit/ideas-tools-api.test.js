@@ -170,3 +170,37 @@ test("idea_list: листание — offset и has_more; за последне�
   assert.equal(call(ctx, "idea_list", { offset: -1 }).error, "invalid_arguments");
   assert.equal(call(ctx, "idea_list", { offset: 201 }).error, "invalid_arguments");
 });
+
+test("idea_get читает идею по точному коду в рамках пользователя и чата", () => {
+  const world = createWorld();
+  const owner = world.ctxFor("1", "10");
+  const saved = call(owner, "idea_save", idea("Книжный клуб", { next_step: "Найти место" }));
+
+  assert.deepEqual(call(owner, "idea_get", { id: `#${saved.id.toUpperCase()}.` }), { ok: true, idea: saved.idea });
+  assert.deepEqual(call(owner, "idea_get", { id: "wrong" }), { ok: false, error: "invalid_id", hint: ERROR_HINTS.invalid_id });
+
+  for (const other of [world.ctxFor("1", "11"), world.ctxFor("2", "10")]) {
+    assert.deepEqual(call(other, "idea_get", { id: saved.id }), {
+      ok: false, error: "not_found", id: saved.id, hint: ERROR_HINTS.not_found
+    });
+  }
+  assert.equal(call(owner, "idea_get", { id: saved.id, user_id: "11" }).error, "invalid_arguments");
+});
+
+test("idea_stats возвращает точные числа по всем статусам, включая пустой банк", () => {
+  const world = createWorld();
+  const owner = world.ctxFor("1", "10");
+  const empty = { ok: true, total: 0, counts: { new: 0, exploring: 0, done: 0, parked: 0 } };
+
+  assert.deepEqual(call(owner, "idea_stats", {}), empty);
+
+  for (const status of bank.IDEA_STATUSES) {
+    const { id } = call(owner, "idea_save", idea(`Статус ${status}`));
+    assert.equal(call(owner, "idea_update", { id, status }).ok, true);
+  }
+
+  assert.deepEqual(call(owner, "idea_stats", {}), { ok: true, total: 4, counts: { new: 1, exploring: 1, done: 1, parked: 1 } });
+  assert.deepEqual(call(world.ctxFor("1", "11"), "idea_stats", {}), empty);
+  assert.deepEqual(call(world.ctxFor("2", "10"), "idea_stats", {}), empty);
+  assert.equal(call(owner, "idea_stats", { chat_id: "2" }).error, "invalid_arguments");
+});

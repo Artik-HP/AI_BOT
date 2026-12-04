@@ -14,7 +14,7 @@ function isOwner(id) {
 
 // Without BOT_ALLOWED_USER_IDS the bot stays open to everyone; owners are always allowed.
 function isUserAllowed(userId) {
-  if (!CONFIG.BOT_ALLOWED_USER_IDS.length) {
+  if (!CONFIG.BOT_ACCESS_RESTRICTED) {
     return true;
   }
 

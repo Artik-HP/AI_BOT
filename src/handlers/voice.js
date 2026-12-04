@@ -3,22 +3,31 @@ const CONFIG = require("../config");
 const logger = require("../utils/logger");
 const { safeHandler, trySendMessage } = require("../utils/safe");
 const { transcribeAudio } = require("../services/openrouter");
-const { respond } = require("../companion/engine");
 const {
   claimIncomingMessage,
   enqueueChatTask,
   downloadTelegramFile,
-  getBotToBotReplyOptions,
-  isFileTooLargeError,
-  sendAIResponse
+  isFileTooLargeError
 } = require("../services/telegram");
 const { admitMessage, showTyping, messageAuthorized } = require("./guard");
+const { replyWithAi } = require("./reply");
 const { withMessageAuth } = require("../services/auth");
 
-const AUDIO_ERROR_MESSAGE = "Не получилось обработать голосовое сообщение. Попробуй ещё раз или отправь покороче.";
+const AUDIO_ERROR_MESSAGE = "Не получилось обработать голосовое сообщение.";
+
+function describeAudioFailure(error) {
+  if (isFileTooLargeError(error) || error.status === 413) { return buildAudioTooLargeMessage(); }
+  if (error.code === "STT_TIMEOUT" || ["ECONNABORTED", "ETIMEDOUT"].includes(error.code)) {
+    return `${AUDIO_ERROR_MESSAGE} Время ожидания истекло. Отправьте более короткую запись или введите текст вручную.`;
+  }
+  if ([400, 415, 422].includes(error.status)) {
+    return `${AUDIO_ERROR_MESSAGE} Сервис не принял формат записи. Отправьте голосовое Telegram, файл MP3/WAV или введите текст вручную.`;
+  }
+  return `${AUDIO_ERROR_MESSAGE} Сервис временно недоступен. Повторите позже или введите текст вручную.`;
+}
 
 function buildAudioTooLargeMessage() {
-  return `Файл слишком большой. Лимит: ${Math.round(CONFIG.MAX_AUDIO_BYTES / 1024 / 1024)} МБ.`;
+  return `Файл слишком большой. Лимит: ${Math.round(CONFIG.MAX_AUDIO_BYTES / 1024 / 1024)} МБ. Отправьте запись покороче или введите текст вручную.`;
 }
 
 function getAudioMessage(msg) {
@@ -75,6 +84,9 @@ function getAudioFormat(file) {
   return extension || "ogg";
 }
 
+// Download and transcription, then the same reply step as a text message (handlers/reply.js), all in one chat task.
+// A failed download or transcription throws to the caller (AUDIO_ERROR_MESSAGE); a failed AI answer after a good
+// transcript is handled by replyWithAi and reads like the text error (AI_ERROR_MESSAGE).
 async function handleAudioMessage(bot, chatId, msg, audio) {
   if (!messageAuthorized(msg)) return;
   await showTyping(bot, chatId);
@@ -88,12 +100,7 @@ async function handleAudioMessage(bot, chatId, msg, audio) {
     ? `Voice message transcript: ${transcript}\nCaption: ${caption}`
     : transcript;
 
-  const aiReply = await respond(chatId, userText, msg.from, {
-    type: msg.chat?.type,
-    onRound: () => showTyping(bot, chatId)
-  });
-  if (!messageAuthorized(msg)) return;
-  await sendAIResponse(chatId, aiReply, { sourceMessageId: msg.message_id, ...getBotToBotReplyOptions(msg) });
+  await replyWithAi(bot, msg, userText);
 }
 
 function registerVoiceHandler(bot) {
@@ -124,7 +131,7 @@ function registerVoiceHandler(bot) {
       } catch (error) {
         if (!messageAuthorized(msg)) return;
         logger.error("Audio transcription error:", error, error.transcriptionErrors || "");
-        await trySendMessage(bot, chatId, isFileTooLargeError(error) ? buildAudioTooLargeMessage() : AUDIO_ERROR_MESSAGE);
+        await trySendMessage(bot, chatId, describeAudioFailure(error));
       }
     }));
   }));
@@ -134,5 +141,6 @@ module.exports = {
   registerVoiceHandler,
   getAudioMessage,
   getAudioFormat,
-  handleAudioMessage
+  handleAudioMessage,
+  describeAudioFailure
 };

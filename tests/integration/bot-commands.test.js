@@ -115,9 +115,10 @@ test("меню команд Telegram: публичные всем, полное 
     const publicMenu = calls.find((call) => !call.scope);
     const ownerMenu = calls.find((call) => call.scope);
 
-    assert.deepEqual(publicMenu.commands.map((entry) => entry.command), ["start", "idea", "spark", "brainstorm", "ideas", "techniques", "menu", "help", "voice", "status", "reset", "style", "reminders", "login", "logout", "me", "lab"]);
+    assert.deepEqual(publicMenu.commands.map((entry) => entry.command), ["start", "idea", "spark", "word", "brainstorm", "ideas", "techniques", "menu", "help", "voice", "status", "reset", "style", "reminders", "daily", "login", "logout", "me", "export", "lab"]);
     assert.deepEqual(ownerMenu.scope, { type: "chat", chat_id: OWNER });
-    assert.equal(ownerMenu.commands.length, 38, "публичные команды плюс служебные владельца");
+    assert.equal(ownerMenu.commands.length, 42, "публичные команды плюс служебные владельца");
+    assert.ok(ownerMenu.commands.some((entry) => entry.command === "account_preview"));
     assert.ok(ownerMenu.commands.some((entry) => entry.command === "account_unblock"));
     assert.ok(ownerMenu.commands.every((entry) => entry.description.length <= 256 && /^[a-z0-9_]{1,32}$/.test(entry.command)));
   });
@@ -325,5 +326,16 @@ test("bot-to-bot: ответ на фото и голос от бота уход�
       assert.match(sentReply.text, /^@peer_test_bot ответ на вложение/);
       assert.equal(Number(sentReply.reply_to_message_id), incoming.message_id, "ответ привязан к сообщению бота");
     }
+  });
+});
+
+test("control audit: group membership cannot authorize owner-only bot sending", async () => {
+  await withApp({ env: {
+    BOT_TO_BOT_ENABLED: "true", BOT_TO_BOT_OWNER_CHAT_ID: "-100777",
+    BOT_TO_BOT_CHAT_ID: "-100888", BOT_TO_BOT_TARGET_BOT_USERNAME: "peer_test_bot"
+  } }, async ({ tg }) => {
+    tg.message({ chatId: -100777, fromId: 12345, chatType: "supergroup", text: "/bot_send unauthorized-marker" });
+    await tg.waitFor(() => tg.sent().length > 0);
+    assert.ok(!tg.sent().some((sent) => String(sent.chat_id) === "-100888"), "no owner effect from group member");
   });
 });

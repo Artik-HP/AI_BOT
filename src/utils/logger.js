@@ -1,6 +1,5 @@
 const { describeError } = require("./errors");
 const { redact } = require("./redact");
-const { parseBoolean } = require("./parse");
 
 const LEVELS = {
   debug: 10,
@@ -15,14 +14,22 @@ let output = {
   warn: (line) => console.warn(line),
   error: (line) => console.error(line)
 };
+let settings = { LOG_LEVEL: "info", LOG_MESSAGES: false };
+
+function configure(config) {
+  const level = config?.LOG_LEVEL;
+  settings = {
+    LOG_LEVEL: Object.hasOwn(LEVELS, level) ? level : "info",
+    LOG_MESSAGES: config?.LOG_MESSAGES === true
+  };
+}
 
 function currentLevel() {
-  const name = String(process.env.LOG_LEVEL || "info").trim().toLowerCase();
-  return LEVELS[name] ?? LEVELS.info;
+  return LEVELS[settings.LOG_LEVEL];
 }
 
 function messageLoggingEnabled() {
-  return parseBoolean(process.env.LOG_MESSAGES) === true;
+  return settings.LOG_MESSAGES;
 }
 
 function formatArg(arg) {
@@ -70,13 +77,13 @@ function error(...args) {
   write("error", "error", args);
 }
 
-// Message bodies are personal data, so they are logged only on explicit request (LOG_MESSAGES=true).
-function message(direction, details, text) {
+// Optional message events include metadata only.
+function message(direction, details) {
   if (!messageLoggingEnabled()) {
     return;
   }
 
-  info(`[${direction}]`, details, text);
+  info(`[${direction}]`, details);
 }
 
 function setOutput(replacement) {
@@ -85,6 +92,7 @@ function setOutput(replacement) {
 
 module.exports = {
   LEVEL_NAMES: Object.keys(LEVELS),
+  configure,
   debug,
   info,
   warn,

@@ -111,10 +111,10 @@ async function launchApp({ tg, or, env = {}, entry = "index.js", legacy = proces
     exited: () => exited,
     exitPromise,
     authenticate,
-    terminate() {
-      // Windows kill(SIGTERM) is forceful and cannot test JS cleanup. Exercise the same handler via IPC.
-      if (process.platform === "win32") child.send({ type: "test-sigterm" });
-      else child.kill("SIGTERM");
+    terminate() { this.signal("SIGTERM"); },
+    signal(signal) {
+      if (process.platform === "win32" && child.connected) child.send({ signal });
+      else child.kill(signal);
     },
     async waitForOutput(pattern, timeoutMs = 8000) {
       const started = Date.now();
@@ -196,7 +196,7 @@ async function withApp(options, fn) {
     }
 
     if (options.authenticatedFixtures !== false && !options.legacy) {
-      const owners = [options.env?.BOT_OWNER_CHAT_ID, options.env?.BOT_TO_BOT_OWNER_CHAT_ID, options.env?.ACCOUNT_ASSISTANT_OWNER_CHAT_ID].filter(Boolean);
+      const owners = [options.env?.BOT_OWNER_CHAT_ID, options.env?.BOT_TO_BOT_OWNER_CHAT_ID, options.env?.ACCOUNT_ASSISTANT_OWNER_CHAT_ID].filter((id) => /^\d+$/.test(String(id)));
       for (const owner of new Set(owners)) await app.authenticate(owner);
     }
     return await fn({ tg, or, app });

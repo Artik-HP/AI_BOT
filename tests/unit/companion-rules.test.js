@@ -25,7 +25,7 @@ test("модификатор: значения из промпта (8 → −1, 
 });
 
 test("лист персонажа повторяет образец из промпта (первые три строки слово в слово)", () => {
-  const prompt = fs.readFileSync(path.join(__dirname, "..", "..", "src", "companion", "prompt.md"), "utf8").split("\n");
+  const prompt = fs.readFileSync(path.join(__dirname, "..", "..", "src", "companion", "prompt.md"), "utf8").split(/\r?\n/);
   const start = prompt.findIndex((line) => line.startsWith("🧝 Лира"));
   const lira = {
     name: "Лира",

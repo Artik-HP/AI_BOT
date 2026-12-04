@@ -86,6 +86,29 @@ test("данные переживают перезапуск", () => {
   assert.equal(second.getUserCount(), 1);
 });
 
+test("control audit: delayed async rename cannot overwrite a newer shutdown snapshot", async () => {
+  const { file } = tempMemory();
+  const memory = loadMemory(file, { MEMORY_SAVE_DEBOUNCE_MS: "0" });
+  const rename = fs.promises.rename;
+  let blocked = false;
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  fs.promises.rename = async (...args) => {
+    if (args[1] === file) { blocked = true; await gate; }
+    return rename(...args);
+  };
+  try {
+    memory.remember(99, { role: "user", content: "older snapshot" });
+    await waitFor(() => blocked || fs.existsSync(file));
+    memory.remember(99, { role: "user", content: "newer shutdown snapshot" });
+    memory.flushMemory();
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8"))["99"].messages.map((item) => item.content),
+      ["older snapshot", "newer shutdown snapshot"]);
+  } finally { release(); fs.promises.rename = rename; }
+});
+
 test("повреждённый файл + хорошая копия: грузится копия, испорченное сохраняется отдельно (F031)", () => {
   const { dir, file } = tempMemory();
   const good = loadMemory(file, { MEMORY_SAVE_DEBOUNCE_MS: "60000" });
@@ -116,6 +139,82 @@ test("повреждённый файл без копии: старт с пус�
   const quarantined = fs.readdirSync(dir).filter((name) => name.includes(".corrupt-"));
   assert.equal(quarantined.length, 1);
   assert.equal(fs.readFileSync(path.join(dir, quarantined[0]), "utf8"), "обрывок {");
+});
+
+test("storage safety: a failed quarantine cannot permit overwriting unreadable memory", () => {
+  const { file } = tempMemory();
+  fs.writeFileSync(file, "{synthetic interrupted data");
+  const rename = fs.renameSync;
+  try {
+    fs.renameSync = (source, target) => {
+      if (source === file) { throw Object.assign(new Error("synthetic quarantine denied"), { code: "EACCES" }); }
+      return rename(source, target);
+    };
+    assert.throws(() => loadMemory(file), /synthetic quarantine denied/);
+    assert.equal(fs.readFileSync(file, "utf8"), "{synthetic interrupted data");
+  } finally { fs.renameSync = rename; }
+});
+
+test("storage safety: a non-object memory root is quarantined rather than silently discarded", () => {
+  const { dir, file } = tempMemory();
+  fs.writeFileSync(file, '["synthetic wrong schema"]');
+  loadMemory(file);
+  const preserved = fs.readdirSync(dir).find((name) => name.includes(".corrupt-"));
+  assert.ok(preserved);
+  assert.equal(fs.readFileSync(path.join(dir, preserved), "utf8"), '["synthetic wrong schema"]');
+});
+
+test("storage safety: an empty primary file restores the verified backup", () => {
+  const { dir, file } = tempMemory();
+  const first = loadMemory(file, { MEMORY_SAVE_DEBOUNCE_MS: "60000" });
+  first.remember("saved", { role: "user", content: "synthetic backup content" });
+  assert.equal(first.flushMemory(), true);
+  first.closeMemory();
+  fs.writeFileSync(file, "");
+  const restored = loadMemory(file);
+  assert.equal(restored.getUserMemory("saved").messages[0]?.content, "synthetic backup content");
+  const preserved = fs.readdirSync(dir).find((name) => name.includes(".corrupt-"));
+  assert.ok(preserved);
+  assert.equal(fs.readFileSync(path.join(dir, preserved), "utf8"), "");
+});
+
+test("storage privacy: malformed memory diagnostics never include private file contents", () => {
+  const { file } = tempMemory();
+  const privateText = "PRIVMEM";
+  fs.writeFileSync(file, privateText);
+  const print = console.error;
+  let output = "";
+  try {
+    console.error = (...args) => { output += args.map(String).join(" "); };
+    loadMemory(file, { LOG_LEVEL: "error" });
+    assert.ok(!output.includes(privateText));
+    assert.ok(output.includes("Memory load error"));
+  } finally { console.error = print; }
+});
+
+test("storage safety: delayed old backup cannot overwrite a newer flushed backup", { timeout: 5000 }, async () => {
+  const { file } = tempMemory();
+  const memory = loadMemory(file, { MEMORY_SAVE_DEBOUNCE_MS: "0", MEMORY_BACKUP_INTERVAL_MS: "0" });
+  const copy = fs.promises.copyFile;
+  let release;
+  let entered = false;
+  const gate = new Promise((resolve) => { release = resolve; });
+  fs.promises.copyFile = async (source, target) => {
+    if (source !== file) { return copy(source, target); }
+    const bytes = await fs.promises.readFile(source);
+    entered = true;
+    await gate;
+    await fs.promises.writeFile(target, bytes);
+  };
+  try {
+    memory.remember("99", { role: "user", content: "older backup" });
+    await waitFor(() => entered);
+    memory.remember("99", { role: "user", content: "newer backup" });
+    assert.equal(memory.flushMemory(), true);
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(JSON.parse(fs.readFileSync(`${file}.bak`, "utf8"))["99"].messages.at(-1).content, "newer backup");
+  } finally { release(); fs.promises.copyFile = copy; }
 });
 
 test("лимит хранимых сообщений: лишнее уходит в долгую память", () => {

@@ -3,7 +3,7 @@ const CONFIG = require("../config");
 const { checkContext } = require("./auth");
 const logger = require("../utils/logger");
 const { ApiError, describeError, isTransientError, toSafeError } = require("../utils/errors");
-const { sanitizeInline, trimLineEnds } = require("../utils/text");
+const { cutSafely, sanitizeInline, trimLineEnds } = require("../utils/text");
 const {
   MAX_HISTORY_MESSAGES,
   getUserMemory,
@@ -47,15 +47,21 @@ function getRetryDelayMs(error) {
 }
 
 // OpenRouter may answer HTTP 200 with an {"error": ...} body when the upstream provider failed.
-function assertNoProviderError(data) {
+function rejectsTools(status, data) {
+  const message = typeof data?.error === "string" ? data.error : data?.error?.message;
+  return [400, 404, 422].includes(Number(status)) && typeof message === "string" &&
+    /(?:no endpoints found that support tool use|(?:tools?|functions?|tool use).{0,60}(?:not supported|unsupported)|(?:does not support|do not support|unsupported).{0,60}(?:tools?|functions?|tool use))/i.test(message.slice(0, 600));
+}
+
+function assertNoProviderError(data, hasTools) {
   if (!data?.error) {
     return;
   }
 
   const status = Number(data.error.code);
-  throw new ApiError(`OpenRouter error: ${data.error.message || JSON.stringify(data.error)}`, {
+  throw new ApiError("OpenRouter provider request failed", {
     status: Number.isInteger(status) ? status : undefined,
-    details: data.error
+    code: hasTools && rejectsTools(status, data) ? "TOOLS_UNSUPPORTED" : undefined
   });
 }
 
@@ -72,7 +78,7 @@ async function postJson(pathname, body, { timeout = REQUEST_TIMEOUT_MS, retries 
       });
 
       checkContext();
-      assertNoProviderError(response.data);
+      assertNoProviderError(response.data, Boolean(body.tools?.length));
       return response.data;
     } catch (error) {
       checkContext();
@@ -82,6 +88,10 @@ async function postJson(pathname, body, { timeout = REQUEST_TIMEOUT_MS, retries 
         continue;
       }
 
+      const status = error?.response?.status;
+      if (body.tools?.length && rejectsTools(status, error.response?.data)) {
+        throw new ApiError("OpenRouter model does not support tool calls", { status, code: "TOOLS_UNSUPPORTED" });
+      }
       throw toSafeError(error);
     }
   }
@@ -321,7 +331,7 @@ function getSttModels() {
   return [...new Set(models.map((model) => model.trim()).filter(Boolean))];
 }
 
-async function transcribeWithSttEndpoint(audioBuffer, format, model) {
+async function transcribeWithSttEndpoint(audioBuffer, format, model, timeout) {
   const data = await postJson("/audio/transcriptions", {
     model,
     input_audio: {
@@ -330,9 +340,9 @@ async function transcribeWithSttEndpoint(audioBuffer, format, model) {
     },
     ...(CONFIG.STT_LANGUAGE ? { language: CONFIG.STT_LANGUAGE } : {}),
     temperature: 0
-  });
+  }, { timeout });
 
-  const transcript = data?.text?.trim();
+  const transcript = typeof data?.text === "string" ? data.text.trim() : "";
 
   if (!transcript) {
     throw new ApiError("OpenRouter returned an empty transcription", { code: "EMPTY_TRANSCRIPT" });
@@ -341,7 +351,7 @@ async function transcribeWithSttEndpoint(audioBuffer, format, model) {
   return transcript;
 }
 
-async function transcribeWithAudioChat(audioBuffer, format) {
+async function transcribeWithAudioChat(audioBuffer, format, timeout) {
   const data = await postJson("/chat/completions", {
     model: CONFIG.AUDIO_FALLBACK_MODEL,
     messages: [
@@ -363,7 +373,7 @@ async function transcribeWithAudioChat(audioBuffer, format) {
       }
     ],
     temperature: 0
-  });
+  }, { timeout });
 
   const transcript = extractMessageText(data?.choices?.[0]?.message?.content).trim();
 
@@ -385,15 +395,29 @@ function withTranscriptionErrors(error, errors) {
 
 async function transcribeAudio(audioBuffer, format) {
   const errors = [];
+  const deadline = Date.now() + CONFIG.STT_TOTAL_TIMEOUT_MS;
+  const timeoutError = () => new ApiError("Превышено общее время расшифровки. Попробуйте более короткую запись.", { code: "STT_TIMEOUT" });
+  async function withinBudget(request) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) { throw timeoutError(); }
+    try {
+      const result = await request(Math.min(remaining, REQUEST_TIMEOUT_MS));
+      if (Date.now() >= deadline) { throw timeoutError(); }
+      return result;
+    } catch (error) {
+      if (Date.now() >= deadline || (remaining <= REQUEST_TIMEOUT_MS && error.code === "ECONNABORTED")) { throw timeoutError(); }
+      throw error;
+    }
+  }
 
   for (const model of getSttModels()) {
     try {
-      return await transcribeWithSttEndpoint(audioBuffer, format, model);
+      return await withinBudget((timeout) => transcribeWithSttEndpoint(audioBuffer, format, model, timeout));
     } catch (error) {
       errors.push({ model, error });
       logger.warn("STT endpoint failed:", model, error);
 
-      if (FATAL_STT_STATUSES.has(error.status)) {
+      if (FATAL_STT_STATUSES.has(error.status) || error.code === "STT_TIMEOUT") {
         throw withTranscriptionErrors(error, errors);
       }
     }
@@ -402,14 +426,16 @@ async function transcribeAudio(audioBuffer, format) {
   if (CONFIG.AUDIO_FALLBACK_MODEL) {
     try {
       logger.warn("Trying audio chat fallback:", CONFIG.AUDIO_FALLBACK_MODEL);
-      return await transcribeWithAudioChat(audioBuffer, format);
+      return await withinBudget((timeout) => transcribeWithAudioChat(audioBuffer, format, timeout));
     } catch (error) {
       errors.push({ model: CONFIG.AUDIO_FALLBACK_MODEL, error });
       logger.warn("Audio chat fallback failed:", error);
+      if (FATAL_STT_STATUSES.has(error.status) || error.code === "STT_TIMEOUT") { throw withTranscriptionErrors(error, errors); }
     }
   }
 
-  const lastError = errors[errors.length - 1]?.error || new ApiError("Audio transcription failed");
+  const lastError = errors.find(({ error }) => error.code === "STT_TIMEOUT")?.error ||
+    errors.find(({ error }) => isTransientError(error))?.error || errors[0]?.error || new ApiError("Audio transcription failed");
   throw withTranscriptionErrors(lastError, errors);
 }
 
@@ -472,7 +498,7 @@ function trimAccountReply(text) {
     return cleanText;
   }
 
-  return `${cleanText.slice(0, CONFIG.ACCOUNT_ASSISTANT_MAX_TEXT_CHARS - 3).trim()}...`;
+  return `${cutSafely(cleanText, CONFIG.ACCOUNT_ASSISTANT_MAX_TEXT_CHARS - 3).trim()}...`;
 }
 
 function parseSendableFlag(value) {
@@ -513,7 +539,7 @@ function parseAccountAssistantDraft(rawReply) {
 async function draftAccountReply(chatId, text, senderProfile = {}, options = {}) {
   checkContext();
   const memory = getUserMemory(chatId);
-  const cleanText = trimAccountReply(text);
+  const cleanText = String(text ?? "").trim();
 
   if (!cleanText) {
     return {
@@ -546,10 +572,8 @@ async function draftAccountReply(chatId, text, senderProfile = {}, options = {})
 
   const draft = parseAccountAssistantDraft(rawReply);
   checkContext();
-  remember(chatId, { role: "user", content: cleanText });
-
-  if (draft.reply) {
-    remember(chatId, { role: "assistant", content: draft.reply });
+  if (options.rememberUser !== false) {
+    remember(chatId, { role: "user", content: cleanText });
   }
 
   return draft;

@@ -38,9 +38,13 @@ function registerTextHandler(bot, commands, lab = null) {
       return;
     }
 
-    logger.message("in", { chatId, userId: msg.from?.id, username: msg.from?.username }, text);
+    logger.message("in", { chatId });
 
     if (!isBotMessage && text && await commands.handleMenuButton(chatId, text, msg.from.id, msg)) {
+      return;
+    }
+
+    if (!isBotMessage && text && await commands.handleWordReply?.(msg, text)) {
       return;
     }
 

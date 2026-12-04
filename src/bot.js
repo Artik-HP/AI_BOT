@@ -68,8 +68,9 @@ function createPollingErrorLogger(now = Date.now) {
   return function logPollingError(error) {
     const current = now();
     const message = String(error?.message || "");
-    const status = message.match(/\b(401|409)\b/)?.[1] || "";
-    const signature = `${error?.code || ""}|${status}`;
+    const status = String(error?.response?.statusCode || error?.response?.body?.error_code || message.match(/\b([45]\d\d)\b/)?.[1] || "");
+    const networkCode = error?.cause?.code || message.match(/\b(?:ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EPIPE|ECONNABORTED)\b/)?.[0] || "";
+    const signature = `${error?.code || ""}|${status}|${networkCode}`;
     const repeat = signature === lastSignature;
 
     // Only a repeat of the same failure is summarised; a different one (say, 409 after network errors) is logged at once.
@@ -118,8 +119,36 @@ function registerProcessHandlers(shutdown) {
   });
 
   for (const [signal, exitCode] of Object.entries(SIGNAL_EXIT_CODES)) {
-    process.once(signal, () => shutdown(exitCode, signal));
+    process.on(signal, () => shutdown(exitCode, signal));
   }
+}
+
+// Every module with data of a person or a chat says here what /reset, any logout or block, /status and /export do to
+// it (src/lifecycle.js). Explicit and in one place, so that a new module cannot be forgotten in five others. The order
+// is the order of the /status lines.
+function registerLifecycle({ commands, lab }) {
+  const lifecycle = require("./lifecycle");
+
+  lifecycle.registerModule("chatMemory", require("./services/memory").lifecycleHooks);
+  lifecycle.registerModule("sparkHistory", require("./ideas/recent").lifecycleHooks);
+  lifecycle.registerModule("wordIdea", require("./ideas/word").lifecycleHooks);
+
+  if (CONFIG.COMPANION_TOOLS_ENABLED) {
+    lifecycle.registerModule("facts", require("./companion/tools").lifecycleHooks);
+    lifecycle.registerModule("ideaBank", require("./handlers/ideas").lifecycleHooks);
+    lifecycle.registerModule("reminders", require("./companion/reminders").lifecycleHooks);
+    lifecycle.registerModule("dailySpark", require("./companion/reminders").dailyHooks);
+  }
+
+  if (lab) {
+    lifecycle.registerModule("lab", lab.lifecycleHooks());
+  }
+
+  lifecycle.registerModule("accountAssistant", require("./services/accountAssistant").lifecycleHooks);
+  lifecycle.registerModule("menu", commands.lifecycleHooks);
+  lifecycle.registerModule("actions", require("./handlers/actions").lifecycleHooks);
+  // Any logout (/logout, /login, a block through /access) goes through auth.logout(), and it calls this.
+  require("./services/auth").setRevokeHandler((userId) => lifecycle.revokeUser(userId));
 }
 
 function start() {
@@ -154,9 +183,12 @@ function start() {
   const accounts = require("./accounts").registerAccounts(bot);
   require("./services/auth").auth.accountPolicy = CONFIG.DATABASE_URL ? (userId) => require("./database").getDatabase().checkAccount(userId) : null;
   const lab = CONFIG.AI_LAB_ENABLED ? require("./lab/telegram").registerLab(bot) : null;
-  commands.initCommands(bot);
-  const reminders = CONFIG.COMPANION_TOOLS_ENABLED ? require("./companion/reminders").startReminderScheduler(bot) : null;
-  require("./services/auth").registerAuth(bot, (msg) => commands.sendMainMenu(msg.chat.id), (userId) => lab?.revokeUser(userId));
+  commands.initCommands(bot, { lab });
+  registerLifecycle({ commands, lab });
+  const reminders = CONFIG.COMPANION_TOOLS_ENABLED
+    ? require("./companion/reminders").startReminderScheduler(bot, { deliverDaily: (entry) => commands.deliverDaily(entry) })
+    : null;
+  require("./services/auth").registerAuth(bot, (msg, payload) => commands.afterLogin(msg, payload));
   registerVoiceHandler(bot);
   registerPhotoHandler(bot);
   registerTextHandler(bot, commands, lab);

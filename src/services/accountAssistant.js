@@ -3,15 +3,16 @@ const logger = require("../utils/logger");
 const { safeHandler } = require("../utils/safe");
 const { createKeyedQueue } = require("../utils/queue");
 const { createTtlSet } = require("../utils/ttlSet");
-const { TELEGRAM_MESSAGE_LIMIT } = require("../utils/text");
+const { cutSafely, splitMessage, TELEGRAM_MESSAGE_LIMIT } = require("../utils/text");
 const { draftAccountReply } = require("./openrouter");
 const { isAddressedToThisBot } = require("./telegram");
 const { auth, runWithLease, withMessageAuth, checkContext } = require("./auth");
 const { admitMessage, admitCallback } = require("../handlers/guard");
+const { createAccountState, serializePeer, restorePeer } = require("./accountState");
+const { remember, flushMemory } = require("./memory");
 
 const { parseBoolean } = CONFIG;
 const MAX_BURST_ITEMS = 20;
-const MAX_INCOMING_TEXT_CHARS = 3000;
 const MAX_TRACKED_CHATS = 500;
 const TASKS_GRACE_MS = 8000;
 
@@ -34,6 +35,9 @@ let eventFilterFactory = () => {
 
 let accountClient = null;
 let connecting = null;
+let disconnecting = null;
+let stopping = null;
+const clientHandlers = new WeakMap();
 let lifecycleGeneration = 0;
 let desiredEnabled = Boolean(CONFIG.ACCOUNT_ASSISTANT_ENABLED);
 let controlBot = null;
@@ -48,6 +52,59 @@ const accountAssistantBlock = new Set(CONFIG.ACCOUNT_ASSISTANT_BLOCK_CHATS.map(n
 
 const VALID_MODES = new Set(["approval", "auto", "dry-run"]);
 const pendingDrafts = new Map();
+let stateStore = null;
+let stateLoaded = false;
+function journal() {
+  stateStore ||= createAccountState(CONFIG.ACCOUNT_ASSISTANT_STATE_FILE);
+  return stateStore;
+}
+
+function persistDraft(draft, recordIds = []) {
+  const saved = { ...draft };
+  saved.peerDescriptor = serializePeer(draft.inputChat) || draft.peerDescriptor;
+  delete saved.inputChat;
+  delete saved.authLease;
+  journal().patch({ drafts: { [draft.id]: saved }, incoming: Object.fromEntries(recordIds.map((id) => [id, undefined])) });
+}
+
+function deleteDraft(id) {
+  journal().update((state) => {
+    const now = Date.now();
+    for (const recordId of state.drafts[id]?.recordIds || []) {
+      state.processed[recordId] = now + CONFIG.PROCESSED_MESSAGE_TTL_MS;
+    }
+    delete state.drafts[id];
+    const retained = Object.entries(state.processed).filter(([, expiry]) => expiry > now).slice(-10000);
+    state.processed = Object.fromEntries(retained);
+  });
+  pendingDrafts.delete(id);
+}
+
+function restoreAccountState() {
+  if (stateLoaded) { return; }
+  const state = journal().snapshot();
+  for (const [id, expiry] of Object.entries(state.processed)) {
+    if (expiry > Date.now()) { processedMessages.add(id); }
+  }
+  for (const draft of Object.values(state.drafts)) {
+    pendingDrafts.set(draft.id, { ...draft, authLease: null, deliveryUncertain: Boolean(draft.deliveryUncertain || draft.sending), sending: false, redrafting: false });
+    for (const id of draft.recordIds || []) { processedMessages.add(id); }
+  }
+  // Interrupted work is restored for approval only, never automatically sent after a restart.
+  for (const entry of Object.values(state.incoming)) {
+    const draft = {
+      id: createDraftId(), chatId: entry.chatId, senderId: entry.profile.id,
+      incomingText: entry.incomingText, reply: "", sendable: false,
+      reason: "Работа прервана. Используйте /account_redraft или /account_reply.",
+      senderName: entry.profile.name, username: entry.profile.username,
+      replyToMessageId: entry.messageId, createdAt: new Date().toISOString(), recordIds: [entry.recordId],
+      peerDescriptor: entry.peerDescriptor
+    };
+    storePendingDraft(draft, [entry.recordId]);
+    processedMessages.add(entry.recordId);
+  }
+  stateLoaded = true;
+}
 const pendingBursts = new Map();
 const lastHandledAt = new Map();
 const enqueueChatTask = createKeyedQueue();
@@ -121,6 +178,9 @@ function getAccountAssistantStatus() {
     pendingDrafts: pendingDrafts.size,
     allowListSize: accountAssistantAllow.size,
     blockListSize: accountAssistantBlock.size,
+    queuedTasks: enqueueChatTask.getStats().pending,
+    queuedBursts: pendingBursts.size,
+    storage: stateStore ? stateStore.health() : { ready: false, state: "not-opened" },
     ownerChatIdConfigured: Boolean(CONFIG.ACCOUNT_ASSISTANT_OWNER_CHAT_ID)
   };
 }
@@ -196,6 +256,7 @@ function setAccountAssistantMode(mode) {
   }
 
   accountAssistantMode = cleanMode;
+  lifecycleGeneration += 1;
   return true;
 }
 
@@ -239,7 +300,7 @@ function trimText(text, maxLength = TELEGRAM_MESSAGE_LIMIT) {
     return cleanText;
   }
 
-  return `${cleanText.slice(0, maxLength - 3).trim()}...`;
+  return `${cutSafely(cleanText, maxLength - 3).trim()}...`;
 }
 
 function delay(ms) {
@@ -272,7 +333,8 @@ function buildAccountAssistantHelpText() {
     "Account assistant команды для владельца:",
     "/account_help — показать это сообщение",
     "/account_status — статус аккаунт-ассистента",
-    "/account_pending — список черновиков",
+    "/account_pending [страница] — черновики, состояние и действия",
+    "/account_preview id — повторить предпросмотр без новой AI-генерации",
     "/account_send <id> — отправить черновик",
     "/account_drop <id> — отклонить черновик",
     "/account_reply <id> текст — отправить собственный ответ",
@@ -306,6 +368,9 @@ function buildAccountAssistantConfigText() {
 
 async function sendDirectAccountMessage(chatId, text) {
   if (!auth.authenticated(CONFIG.ACCOUNT_ASSISTANT_OWNER_CHAT_ID)) throw new Error("AUTH_REQUIRED");
+  if (getEffectiveMode() === "dry-run") {
+    throw new Error("DRY-RUN: отправка отключена. Сначала выберите режим approval.");
+  }
   if (!accountClient) {
     throw new Error("Account client is not connected");
   }
@@ -355,6 +420,7 @@ function buildDraftNotice(draft, title = "Новый входящий в Telegra
     "",
     `Решение AI: ${draft.sendable ? "можно отправить" : "нужно подтверждение"}`,
     `Причина: ${reason}`,
+    draft.deliveryUncertain ? "Предыдущая отправка прервана: проверьте Telegram перед повтором." : "",
     draft.autoBlockedReason ? `Автоотправка заблокирована: ${draft.autoBlockedReason}` : "",
     "",
     `Свой текст: /account_reply ${draft.id} твой ответ`
@@ -363,17 +429,18 @@ function buildDraftNotice(draft, title = "Новый входящий в Telegra
   return trimText(text, TELEGRAM_MESSAGE_LIMIT);
 }
 
-function buildDraftKeyboard(id) {
+function buildDraftKeyboard(id, revision = 0) {
+  const suffix = revision ? `:${revision}` : "";
   return {
     reply_markup: {
       inline_keyboard: [
         [
-          { text: "Отправить", callback_data: `account:send:${id}` },
-          { text: "Редрафт", callback_data: `account:redraft:${id}` }
+          { text: "Отправить", callback_data: `account:send:${id}${suffix}` },
+          { text: "Редрафт", callback_data: `account:redraft:${id}${suffix}` }
         ],
         [
-          { text: "Отклонить", callback_data: `account:drop:${id}` },
-          { text: "Заблокировать отправителя", callback_data: `account:block:${id}` }
+          { text: "Отклонить", callback_data: `account:drop:${id}${suffix}` },
+          { text: "Заблокировать отправителя", callback_data: `account:block:${id}${suffix}` }
         ]
       ]
     }
@@ -395,16 +462,19 @@ function blockDraftSender(draft) {
   return targets.map((target) => addPeerToSet(accountAssistantBlock, target)).some(Boolean);
 }
 
-async function editOwnerNotice(draft, text) {
-  if (!auth.valid(draft.authLease)) return;
+async function editOwnerNotice(draft, text, refreshKeyboard = false) {
+  if (!auth.valid(draft.authLease)) return false;
   if (!controlBot || !draft.noticeMessageId || !CONFIG.ACCOUNT_ASSISTANT_OWNER_CHAT_ID) {
-    return;
+    return false;
   }
 
-  await controlBot.editMessageText(trimText(text, TELEGRAM_MESSAGE_LIMIT), {
+  return controlBot.editMessageText(trimText(text, TELEGRAM_MESSAGE_LIMIT), {
     chat_id: CONFIG.ACCOUNT_ASSISTANT_OWNER_CHAT_ID,
-    message_id: draft.noticeMessageId
-  }).catch(() => {});
+    message_id: draft.noticeMessageId,
+    ...(refreshKeyboard ? {
+      reply_markup: buildDraftKeyboard(draft.id, draft.previewRevision).reply_markup
+    } : {})
+  }).then(() => true, () => false);
 }
 
 async function notifyOwner(chatId, text) {
@@ -416,50 +486,69 @@ async function notifyOwner(chatId, text) {
   await controlBot.sendMessage(chatId, trimText(text, TELEGRAM_MESSAGE_LIMIT)).catch(() => {});
 }
 
-function storePendingDraft(draft) {
+function storePendingDraft(draft, recordIds = []) {
+  persistDraft(draft, recordIds);
   pendingDrafts.set(draft.id, draft);
-  setTimeout(() => {
-    pendingDrafts.delete(draft.id);
-  }, CONFIG.ACCOUNT_ASSISTANT_DRAFT_TTL_MS).unref?.();
 }
 
 async function notifyOwnerAboutDraft(draft, title) {
-  if (!auth.valid(draft.authLease)) return;
+  if (!auth.valid(draft.authLease)) throw new Error("AUTH_REQUIRED");
   if (!controlBot || !CONFIG.ACCOUNT_ASSISTANT_OWNER_CHAT_ID) {
     logger.warn("Account assistant draft skipped: owner chat id is not configured.");
     return;
   }
 
-  storePendingDraft(draft);
+  if (pendingDrafts.get(draft.id) !== draft) throw new Error("Draft not found or expired");
   const notice = await controlBot.sendMessage(
     CONFIG.ACCOUNT_ASSISTANT_OWNER_CHAT_ID,
     buildDraftNotice(draft, title),
-    buildDraftKeyboard(draft.id)
+    buildDraftKeyboard(draft.id, draft.previewRevision)
   );
 
-  draft.noticeMessageId = notice.message_id;
+  if (pendingDrafts.get(draft.id) === draft) {
+    const notified = { ...draft, noticeMessageId: notice.message_id, requiresPreview: false };
+    persistDraft(notified);
+    Object.assign(draft, notified);
+  }
 }
 
-async function sendAccountText(draft, text) {
+async function sendAccountText(draft, text, automatic) {
   if (!auth.valid(draft.authLease)) throw new Error("AUTH_REQUIRED");
+  if (getEffectiveMode() === "dry-run") {
+    throw new Error("DRY-RUN: отправка отключена. Сначала выберите режим approval.");
+  }
   const message = trimText(text, CONFIG.ACCOUNT_ASSISTANT_MAX_TEXT_CHARS);
 
   if (!message) {
     throw new Error("Cannot send an empty account reply");
   }
 
+  const client = accountClient;
+  if (!client?.connected || !accountAssistantEnabled) {
+    throw new Error("Account client is not connected");
+  }
+  const peer = draft.inputChat || restorePeer(draft.peerDescriptor) || await client.getInputEntity(resolvePeer(draft.chatId));
+  function assertSendAllowed() {
+    if (!auth.valid(draft.authLease) || client !== accountClient || !accountAssistantEnabled || getEffectiveMode() === "dry-run" ||
+        (automatic && (getEffectiveMode() !== "auto" || automatic.generation !== lifecycleGeneration || !desiredEnabled ||
+          !shouldHandlePeer(automatic.profile) || (accountAssistantPrivateOnly && !automatic.isPrivate)))) {
+      throw new Error("Account send cancelled because the owner changed the assistant state");
+    }
+  }
+  assertSendAllowed();
   try {
-    return await accountClient.sendMessage(draft.inputChat, {
+    return await client.sendMessage(peer, {
       message,
       replyTo: draft.replyToMessageId,
       linkPreview: false
     });
   } catch (error) {
-    if (!draft.replyToMessageId || !auth.valid(draft.authLease)) {
+    if (!draft.replyToMessageId || !/^(?:REPLY_MESSAGE_ID_INVALID|MSG_ID_INVALID)$/.test(error?.errorMessage || "")) {
       throw error;
     }
+    assertSendAllowed();
 
-    return accountClient.sendMessage(draft.inputChat, {
+    return client.sendMessage(peer, {
       message,
       linkPreview: false
     });
@@ -473,41 +562,57 @@ function createBusyError() {
 // Only one caller at a time may send a draft: a double tap must not message the contact twice.
 function getActiveDraft(id) {
   const draft = pendingDrafts.get(id);
-  if (draft && !auth.valid(draft.authLease)) { pendingDrafts.delete(id); return null; }
+  if (!draft) return null;
+  // On restart the process has no old login leases. Only a newly authenticated owner can recover a saved draft.
+  draft.authLease ??= auth.capture(CONFIG.ACCOUNT_ASSISTANT_OWNER_CHAT_ID);
+  if (!auth.valid(draft.authLease)) return null;
   return draft;
 }
 
-function claimDraft(id) {
-  const draft = pendingDrafts.get(id);
-
-  if (draft && !auth.valid(draft.authLease)) {
-    pendingDrafts.delete(id);
-    throw new Error("Draft not found or expired");
-  }
+function claimDraft(id, allowUnreviewed = false) {
+  const draft = getActiveDraft(id);
 
   if (!draft) {
     throw new Error("Draft not found or expired");
   }
 
+  if (Date.now() - Date.parse(draft.updatedAt || draft.createdAt) >= CONFIG.ACCOUNT_ASSISTANT_DRAFT_TTL_MS) {
+    throw new Error("Draft expired; use /account_redraft before sending");
+  }
+
   if (draft.sending) {
     throw createBusyError();
   }
+  if (draft.redrafting) { throw createBusyError(); }
+  if (draft.requiresPreview && !allowUnreviewed) { throw new Error("Draft preview not delivered; use /account_redraft or /account_reply"); }
 
   draft.sending = true;
   return draft;
 }
 
-async function sendPendingDraft(id, overrideText) {
-  const draft = claimDraft(id);
+async function sendPendingDraft(id, overrideText, automatic) {
+  const draft = claimDraft(id, Boolean(overrideText || automatic));
 
   try {
-    await sendAccountText(draft, overrideText || draft.reply);
+    persistDraft(draft);
+    await sendAccountText(draft, overrideText || draft.reply, automatic);
   } catch (error) {
     draft.sending = false;
+    draft.deliveryUncertain = /ECONNRESET|ETIMEDOUT|ECONNABORTED|TIMEOUT/.test(String(error?.code || error?.message || ""));
+    persistDraft(draft);
     throw error;
   }
 
-  pendingDrafts.delete(id);
+  if (!draft.userRemembered) { remember(`account:${draft.chatId}`, { role: "user", content: draft.incomingText }); }
+  remember(`account:${draft.chatId}`, { role: "assistant", content: trimText(overrideText || draft.reply, CONFIG.ACCOUNT_ASSISTANT_MAX_TEXT_CHARS) });
+  try {
+    if (!flushMemory()) { throw new Error("Conversation memory commit failed"); }
+    deleteDraft(id);
+  } catch {
+    draft.deliveryUncertain = true;
+    await notifyOwner(CONFIG.ACCOUNT_ASSISTANT_OWNER_CHAT_ID, "Telegram подтвердил отправку, но результат не записан в журнал. Не повторяйте отправку; проверьте переписку и восстановите запись журнала.");
+    throw new Error("Telegram confirmed delivery; journal commit failed. Do not resend without checking Telegram.");
+  }
   await editOwnerNotice(draft, `Отправлено в аккаунт.\n\nID: ${draft.id}\nКому: ${draft.senderName}`);
 }
 
@@ -543,7 +648,8 @@ function addToBurst(entry, waitMs) {
   burst.items.push(entry);
 
   if (burst.items.length > MAX_BURST_ITEMS) {
-    burst.items.shift();
+    clearTimeout(burst.timer);
+    flushBurst(key);
   }
 }
 
@@ -559,9 +665,10 @@ function flushBurst(key) {
   }
 
   const last = burst.items[burst.items.length - 1];
-  const combinedText = trimText(burst.items.map((item) => item.incomingText).join("\n"), MAX_INCOMING_TEXT_CHARS);
+  const combinedText = burst.items.map((item) => item.incomingText).join("\n");
 
-  dispatchEntry({ ...last, incomingText: combinedText })
+  const generation = burst.items.every((item) => item.generation === last.generation) ? last.generation : -1;
+  dispatchEntry({ ...last, generation, incomingText: combinedText, recordIds: burst.items.flatMap((item) => item.recordIds) })
     .catch((error) => logger.error("Account assistant task failed:", error));
 }
 
@@ -570,14 +677,18 @@ function dispatchEntry(entry) {
   return enqueueChatTask(entry.chatId, () => runWithLease(entry.authLease, () => processEntry(entry)));
 }
 
-async function processEntry({ message, incomingText, profile, chatId, authLease }) {
-  if (!auth.valid(authLease) || !accountAssistantEnabled) return;
+function canFinishDraft(authLease) {
+  return auth.valid(authLease) && (accountAssistantEnabled || Boolean(stopping)) && stateStore?.health().ready;
+}
+
+async function processEntry({ authLease, message, inputChat: acceptedInputChat, incomingText, profile, chatId, generation, isPrivate, recordIds = [] }) {
+  if (!canFinishDraft(authLease)) return;
   if (CONFIG.ACCOUNT_ASSISTANT_REPLY_DELAY_MS > 0) {
     await delay(CONFIG.ACCOUNT_ASSISTANT_REPLY_DELAY_MS);
   }
 
-  const inputChat = await message.getInputChat();
-  if (!auth.valid(authLease) || !accountAssistantEnabled) return;
+  const inputChat = acceptedInputChat || await message.getInputChat();
+  if (!canFinishDraft(authLease)) return;
 
   if (!inputChat) {
     logger.warn(`Account assistant skipped ${chatId}: could not resolve input chat.`);
@@ -588,7 +699,7 @@ async function processEntry({ message, incomingText, profile, chatId, authLease 
 
   try {
     draft = await draftAccountReply(`account:${chatId}`, incomingText, profile);
-    if (!auth.valid(authLease) || !accountAssistantEnabled) return;
+    if (!canFinishDraft(authLease)) return;
   } catch (error) {
     logger.error(`Account assistant could not draft a reply for ${chatId}:`, error);
     await notifyOwner(
@@ -598,6 +709,7 @@ async function processEntry({ message, incomingText, profile, chatId, authLease 
     return;
   }
 
+  const userRemembered = flushMemory();
   const pendingDraft = {
     authLease,
     id: createDraftId(),
@@ -612,14 +724,22 @@ async function processEntry({ message, incomingText, profile, chatId, authLease 
     reason: draft.reason,
     senderName: profile.name,
     username: profile.username,
-    createdAt: new Date().toISOString()
+    createdAt: new Date().toISOString(),
+    recordIds,
+    userRemembered,
+    requiresPreview: true
   };
+  storePendingDraft(pendingDraft, recordIds);
 
   const mode = getEffectiveMode();
-  const autoRisk = mode === "auto" && draft.sendable ? findAutoSendRisk(draft.reply) : null;
+  const stillAllowed = desiredEnabled && accountAssistantEnabled && generation === lifecycleGeneration &&
+    shouldHandlePeer(profile) && (!accountAssistantPrivateOnly || isPrivate);
+  const autoRisk = mode === "auto" && draft.sendable
+    ? (!stillAllowed ? "Настройки или состояние изменились: требуется подтверждение" : findAutoSendRisk(draft.reply))
+    : null;
 
   if (mode === "auto" && draft.sendable && !autoRisk) {
-    await sendAccountText(pendingDraft, draft.reply);
+    await sendPendingDraft(pendingDraft.id, undefined, { generation, profile, isPrivate });
     logger.info(`Account assistant auto-replied to ${chatId}`);
     await notifyOwner(
       CONFIG.ACCOUNT_ASSISTANT_OWNER_CHAT_ID,
@@ -639,6 +759,7 @@ async function processIncomingAccountMessage(event) {
   if (!accountAssistantEnabled || !started || !accountClient) {
     return;
   }
+  const generation = lifecycleGeneration;
 
   const message = event.message;
 
@@ -652,7 +773,7 @@ async function processIncomingAccountMessage(event) {
     return;
   }
 
-  const incomingText = trimText(message.text || message.message || message.rawText || "", MAX_INCOMING_TEXT_CHARS);
+  const incomingText = String(message.text || message.message || message.rawText || "").trim();
 
   if (!incomingText) {
     return;
@@ -660,16 +781,23 @@ async function processIncomingAccountMessage(event) {
 
   const sender = await message.getSender().catch(() => null);
   const profile = buildSenderProfile(sender, message);
+  if (!accountAssistantEnabled || !desiredEnabled || stopping) { return; }
   const chatId = profile.chatId || profile.id;
 
   // A message without an id cannot be deduplicated, so it is let through rather than mistaken for a repeat.
-  const isRepeat = message.id ? !processedMessages.claim(`${chatId}:${message.id}`) : false;
+  const isRepeat = message.id ? processedMessages.has(`${chatId}:${message.id}`) : false;
 
   if (!chatId || !shouldHandlePeer(profile) || isRepeat) {
     return;
   }
 
-  const entry = { message, incomingText, profile, chatId, authLease };
+  const recordId = message.id ? `${chatId}:${message.id}` : createDraftId();
+  const inputChat = await message.getInputChat();
+  if (!auth.valid(authLease) || generation !== lifecycleGeneration || !inputChat || !accountAssistantEnabled || !desiredEnabled || stopping) { return; }
+  if (processedMessages.has(recordId)) { return; }
+  journal().patch({ incoming: { [recordId]: { recordId, chatId, incomingText, profile, messageId: message.id, isPrivate, peerDescriptor: serializePeer(inputChat) } } });
+  processedMessages.add(recordId);
+  const entry = { authLease, message, inputChat, incomingText, profile, chatId, isPrivate, generation, recordIds: [recordId] };
   const waitMs = getRemainingThrottleMs(chatId);
 
   if (waitMs > 0 || pendingBursts.has(String(chatId))) {
@@ -706,7 +834,12 @@ async function handleAuthenticatedAccountCallback(query) {
   }
   if (!await admitCallback(controlBot, query)) return;
 
-  const [, action, id] = data.split(":");
+  const [, action, id, revision] = data.split(":");
+  if (action === "page") {
+    await sendPendingList(query.message.chat.id, id);
+    await answerCallback(query, "Список обновлён.");
+    return;
+  }
   const draft = getActiveDraft(id);
 
   try {
@@ -717,6 +850,16 @@ async function handleAuthenticatedAccountCallback(query) {
 
     if (draft.sending) {
       await answerCallback(query, "Черновик уже отправляется.");
+      return;
+    }
+
+    if (action === "preview") {
+      await previewPendingDraft(id);
+      await answerCallback(query, "Предпросмотр показан.");
+      return;
+    }
+    if (String(draft.previewRevision || 0) !== String(revision || 0)) {
+      await answerCallback(query, "Кнопка устарела. Откройте актуальный предпросмотр: /account_preview " + id, true);
       return;
     }
 
@@ -744,7 +887,7 @@ async function handleAuthenticatedAccountCallback(query) {
     }
 
     if (action === "drop") {
-      pendingDrafts.delete(id);
+      deleteDraft(id);
       await editOwnerNotice(draft, `Отклонено.\n\nID: ${draft.id}\nОт: ${draft.senderName}`);
       await answerCallback(query, "Отклонено.");
       await notifyOwner(CONFIG.ACCOUNT_ASSISTANT_OWNER_CHAT_ID, [
@@ -757,7 +900,7 @@ async function handleAuthenticatedAccountCallback(query) {
 
     if (action === "block") {
       const blocked = blockDraftSender(draft);
-      pendingDrafts.delete(id);
+      deleteDraft(id);
       await editOwnerNotice(draft, `Заблокирован отправитель.\n\nID: ${draft.id}\nОт: ${draft.senderName}`);
       await answerCallback(query, blocked ? "Отправитель заблокирован." : "Не удалось заблокировать.");
       await notifyOwner(CONFIG.ACCOUNT_ASSISTANT_OWNER_CHAT_ID, [
@@ -788,24 +931,72 @@ async function sendStatus(chatId) {
     `mode: ${describeModes()}`,
     `privateOnly: ${status.privateOnly}`,
     `pendingDrafts: ${status.pendingDrafts}`,
+    `Задач в очереди: ${status.queuedTasks}; ожидают объединения: ${status.queuedBursts}`,
+    `Журнал: ${status.storage.ready ? "готов" : "недоступен"}`,
     `allowList: ${accountAssistantAllow.size ? formatPeerSet(accountAssistantAllow) : "all"}`,
     `blockList: ${accountAssistantBlock.size ? formatPeerSet(accountAssistantBlock) : "none"}`,
     `ownerChatIdConfigured: ${status.ownerChatIdConfigured}`
   ].join("\n"));
 }
 
-async function sendPendingList(chatId) {
-  for (const [key, draft] of pendingDrafts) if (!auth.valid(draft.authLease)) pendingDrafts.delete(key);
-  if (!pendingDrafts.size) {
+async function sendPendingList(chatId, pageText = "1") {
+  const page = Number(pageText);
+  if (!/^\d+$/.test(pageText) || !Number.isSafeInteger(page) || page < 1) {
+    await controlBot.sendMessage(chatId, "Укажите номер страницы: /account_pending 1");
+    return;
+  }
+  const drafts = Array.from(pendingDrafts.keys(), getActiveDraft).filter(Boolean);
+  if (!drafts.length) {
     await controlBot.sendMessage(chatId, "Активных черновиков нет.");
     return;
   }
 
-  const lines = Array.from(pendingDrafts.values()).map((draft) => {
-    return `${draft.id}: ${describeSender(draft)}`;
+  const pages = Math.ceil(drafts.length / 10);
+  if (page > pages) {
+    await controlBot.sendMessage(chatId, `Страницы ${page} нет. Доступно страниц: ${pages}. Начать: /account_pending 1`);
+    return;
+  }
+  const lines = drafts.slice((page - 1) * 10, page * 10).map((draft) => {
+    let state = "готов к подтверждению";
+    let action = `/account_send ${draft.id}`;
+    if (draft.deliveryUncertain) {
+      state = "отправка могла состояться; проверьте Telegram перед повтором";
+      action = `После сверки: /account_drop ${draft.id} — закрыть запись без повторной отправки`;
+    } else if (draft.sending || draft.redrafting) {
+      state = draft.sending ? "отправляется" : "обновляется";
+      action = "Дождитесь результата операции.";
+    } else if (Date.now() - Date.parse(draft.updatedAt || draft.createdAt) >= CONFIG.ACCOUNT_ASSISTANT_DRAFT_TTL_MS) {
+      state = "истёк, требуется обновление";
+      action = `/account_redraft ${draft.id}`;
+    } else if (draft.requiresPreview || !draft.reply) {
+      state = "нужен предпросмотр";
+      action = draft.reply ? `/account_preview ${draft.id}` : `/account_redraft ${draft.id}`;
+    }
+    return `${draft.id}: ${describeSender(draft)} — ${state}\n${action}`;
   });
 
-  await controlBot.sendMessage(chatId, trimText(["Черновики:", ...lines].join("\n")));
+  const notice = ["Черновики:", ...lines, `Страница ${page} из ${pages}`,
+    page < pages ? `Следующая: /account_pending ${page + 1}` : "",
+    page > 1 ? `Предыдущая: /account_pending ${page - 1}` : ""].filter(Boolean).join("\n\n");
+  const keyboard = drafts.slice((page - 1) * 10, page * 10).map((draft) => [
+    { text: `Предпросмотр ${draft.id}`, callback_data: `account:preview:${draft.id}` }
+  ]);
+  const navigation = [];
+  if (page > 1) { navigation.push({ text: "← Назад", callback_data: `account:page:${page - 1}` }); }
+  if (page < pages) { navigation.push({ text: "Далее →", callback_data: `account:page:${page + 1}` }); }
+  if (navigation.length) { keyboard.push(navigation); }
+  const parts = splitMessage(notice);
+  for (let i = 0; i < parts.length; i += 1) {
+    await controlBot.sendMessage(chatId, parts[i], i === parts.length - 1 ? { reply_markup: { inline_keyboard: keyboard } } : undefined);
+  }
+}
+
+async function previewPendingDraft(id) {
+  const draft = getActiveDraft(id);
+  if (!draft) { throw new Error("Черновик уже закрыт. Обновите /account_pending."); }
+  if (draft.sending || draft.redrafting) { throw createBusyError(); }
+  if (!draft.reply) { throw new Error(`Сначала создайте ответ: /account_redraft ${id}`); }
+  await notifyOwnerAboutDraft(draft, "Сохранённый предпросмотр");
 }
 
 async function redraftPendingDraft(id) {
@@ -824,20 +1015,29 @@ async function redraftPendingDraft(id) {
     username: draft.username,
     id: draft.senderId || draft.chatId
   };
-
-  const newDraft = await draftAccountReply(`account:${draft.chatId}`, draft.incomingText, senderProfile);
-
-  draft.reply = newDraft.reply;
-  draft.sendable = newDraft.sendable;
-  draft.reason = newDraft.reason;
-  draft.updatedAt = new Date().toISOString();
-
-  await editOwnerNotice(
-    draft,
-    `Redraft выполнен.\n\nID: ${draft.id}\nОт: ${draft.senderName}\nSendable: ${draft.sendable}`
-  );
-
-  return draft;
+  const revision = (draft.redraftGeneration || 0) + 1;
+  draft.redraftGeneration = revision;
+  draft.redrafting = true;
+  try {
+    const newDraft = await draftAccountReply(`account:${draft.chatId}`, draft.incomingText, senderProfile, { rememberUser: !draft.userRemembered });
+    if (!auth.valid(draft.authLease) || pendingDrafts.get(id) !== draft || draft.sending || draft.redraftGeneration !== revision) {
+      throw new Error("Draft changed or was cancelled while redrafting");
+    }
+    const updatedDraft = { ...draft, previewRevision: (draft.previewRevision || 0) + 1, userRemembered: flushMemory(), requiresPreview: true, reply: newDraft.reply,
+      sendable: newDraft.sendable, reason: newDraft.reason, updatedAt: new Date().toISOString() };
+    persistDraft(updatedDraft);
+    pendingDrafts.set(id, updatedDraft);
+    const edited = await editOwnerNotice(updatedDraft, buildDraftNotice(updatedDraft, "Redraft выполнен."), true);
+    if (!edited) { await notifyOwnerAboutDraft(updatedDraft, "Redraft выполнен."); }
+    if (!auth.valid(draft.authLease) || pendingDrafts.get(id) !== updatedDraft) { throw new Error("Draft cancelled while delivering preview"); }
+    const reviewed = { ...updatedDraft, requiresPreview: false, redrafting: false };
+    persistDraft(reviewed);
+    pendingDrafts.set(id, reviewed);
+    return reviewed;
+  } finally {
+    const current = pendingDrafts.get(id);
+    if (current?.redraftGeneration === revision) { current.redrafting = false; }
+  }
 }
 
 async function openConnection() {
@@ -847,24 +1047,36 @@ async function openConnection() {
     throw new Error(`Missing env: ${missing.join(", ")}`);
   }
 
+  await disconnecting;
+  if (!desiredEnabled || stopping) { return null; }
+
   if (accountClient?.connected) {
     return accountClient;
   }
 
   const client = clientFactory();
 
-  await client.connect();
-
-  if (!(await client.checkAuthorization())) {
+  try {
+    await client.connect();
+    if (!(await client.checkAuthorization())) {
+      throw new Error("Account assistant session is not authorized. Run npm run telegram:session.");
+    }
+    if (!desiredEnabled || stopping) {
+      await client.disconnect();
+      return null;
+    }
+    const handler = safeHandler("Account message handler", processIncomingAccountMessage);
+    const filter = eventFilterFactory();
+    client.addEventHandler(handler, filter);
+    clientHandlers.set(client, { handler, filter });
+    accountClient = client;
+    started = true;
+    logger.info(`Account assistant connected in ${describeModes()} mode.`);
+    return client;
+  } catch (error) {
     await client.disconnect().catch(() => {});
-    throw new Error("Account assistant session is not authorized. Run npm run telegram:session.");
+    throw error;
   }
-
-  client.addEventHandler(safeHandler("Account message handler", processIncomingAccountMessage), eventFilterFactory());
-  accountClient = client;
-  started = true;
-  logger.info(`Account assistant connected in ${describeModes()} mode.`);
-  return client;
 }
 
 // Two quick /account_enable taps must not open two connections with one session.
@@ -878,20 +1090,33 @@ function connectAccountAssistant() {
   return connecting;
 }
 
-async function disconnectClient() {
+function disconnectClient() {
   const client = accountClient;
 
   accountClient = null;
   started = false;
 
-  if (client) {
-    await client.disconnect().catch(() => {});
+  if (!client) {
+    return disconnecting || Promise.resolve();
   }
+  const registration = clientHandlers.get(client);
+  if (registration) {
+    client.removeEventHandler?.(registration.handler, registration.filter);
+    clientHandlers.delete(client);
+  }
+  disconnecting = Promise.resolve().then(() => client.disconnect()).catch((error) => {
+    logger.warn("Account assistant disconnect failed:", error);
+  }).finally(() => { disconnecting = null; });
+  return disconnecting;
 }
 
 // The latest /account_enable or /account_disable wins. Opening the connection can take long, and a disable that
 // arrives meanwhile finds no client to close: whoever finishes connecting afterwards must notice that and clean up.
 async function enableAccountAssistant(chatId) {
+  if (stopping) {
+    throw new Error("Account assistant is stopping");
+  }
+  restoreAccountState();
   const generation = ++lifecycleGeneration;
 
   desiredEnabled = true;
@@ -915,7 +1140,10 @@ async function enableAccountAssistant(chatId) {
     return;
   }
 
-  accountAssistantEnabled = true;
+  accountAssistantEnabled = Boolean(accountClient?.connected);
+  if (!accountAssistantEnabled) {
+    return;
+  }
   warnIfAutoDowngraded();
   await controlBot.sendMessage(chatId, "Account assistant включён и готов к работе.");
 }
@@ -939,14 +1167,24 @@ async function waitForAccountTasks(timeoutMs = TASKS_GRACE_MS) {
 
 // Called on shutdown: releases the Telegram connection and timers. Messages that were held back by the
 // throttle are already consumed from Telegram, so they get their draft now instead of being lost.
-async function stopAccountAssistant() {
-  for (const [key, burst] of Array.from(pendingBursts.entries())) {
-    clearTimeout(burst.timer);
-    flushBurst(key);
+function stopAccountAssistant() {
+  if (stopping) {
+    return stopping;
   }
-
-  await waitForAccountTasks();
-  await disconnectClient();
+  lifecycleGeneration += 1;
+  desiredEnabled = false;
+  accountAssistantEnabled = false;
+  stopping = (async () => {
+    for (const [key, burst] of Array.from(pendingBursts.entries())) {
+      clearTimeout(burst.timer);
+      flushBurst(key);
+    }
+    await waitForAccountTasks();
+    await connecting?.catch(() => {});
+    await disconnectClient();
+    stateStore?.close();
+  })();
+  return stopping;
 }
 
 function registerControlBotHandlers(bot) {
@@ -955,6 +1193,7 @@ function registerControlBotHandlers(bot) {
   }
 
   handlersRegistered = true;
+
   controlBot = bot;
 
   bot.on("callback_query", safeHandler("Account callback", handleAccountCallback));
@@ -970,6 +1209,13 @@ function registerControlBotHandlers(bot) {
     }));
   }
 
+  ownerCommand(/^\/account_preview(?:@\w+)?(?:\s|$)/, async (msg) => {
+    const id = msg.text.trim().split(/\s+/)[1];
+    if (!id) { await notifyOwner(msg.chat.id, "Укажите черновик: /account_preview id"); return; }
+    try { await previewPendingDraft(id); }
+    catch (error) { await notifyOwner(msg.chat.id, error.message); }
+  });
+
   ownerCommand(/^\/account_help(?:@\w+)?(?:\s|$)/, async (msg) => {
     await controlBot.sendMessage(msg.chat.id, buildAccountAssistantHelpText());
   });
@@ -983,7 +1229,7 @@ function registerControlBotHandlers(bot) {
   });
 
   ownerCommand(/^\/account_pending(?:@\w+)?(?:\s|$)/, async (msg) => {
-    await sendPendingList(msg.chat.id);
+    await sendPendingList(msg.chat.id, msg.text.trim().split(/\s+/)[1] || "1");
   });
 
   ownerCommand(/^\/account_enable(?:@\w+)?(?:\s|$)/, async (msg) => {
@@ -1031,6 +1277,7 @@ function registerControlBotHandlers(bot) {
     }
 
     accountAssistantPrivateOnly = value;
+    lifecycleGeneration += 1;
     await controlBot.sendMessage(msg.chat.id, `Private-only установлен в ${accountAssistantPrivateOnly}. Действует до перезапуска.`);
   });
 
@@ -1106,9 +1353,8 @@ function registerControlBotHandlers(bot) {
       return;
     }
 
-    pendingDrafts.delete(id);
-
     if (draft) {
+      deleteDraft(id);
       await editOwnerNotice(draft, `Отклонено.\n\nID: ${draft.id}\nОт: ${draft.senderName}`);
     }
 
@@ -1137,6 +1383,16 @@ async function startAccountAssistant(bot, deps = {}) {
 
   registerControlBotHandlers(bot);
 
+  try {
+    restoreAccountState();
+  } catch (error) {
+    desiredEnabled = false;
+    accountAssistantEnabled = false;
+    logger.error("Account assistant state could not be loaded; assistant disabled:", error);
+    await notifyOwner(CONFIG.ACCOUNT_ASSISTANT_OWNER_CHAT_ID, "Ассистент отключён: не удалось прочитать журнал. Сохраните файл и восстановите проверенную копию.");
+    return null;
+  }
+
   if (!accountAssistantEnabled) {
     logger.info("Account assistant disabled. Set ACCOUNT_ASSISTANT_ENABLED=true to enable it.");
     return null;
@@ -1158,10 +1414,48 @@ async function startAccountAssistant(bot, deps = {}) {
   return accountClient;
 }
 
+function belongsToOwner(id) {
+  return isOwnerActor(id, id);
+}
+
+function revokeAccountDrafts(ownerId) {
+  if (!belongsToOwner(ownerId) || !stateStore?.health().ready) return;
+  if (!pendingDrafts.size && !Object.keys(stateStore.snapshot().incoming).length) return;
+  stateStore.update((state) => {
+    const expiry = Date.now() + CONFIG.PROCESSED_MESSAGE_TTL_MS;
+    for (const id of Object.keys(state.incoming)) state.processed[id] = expiry;
+    for (const draft of Object.values(state.drafts)) {
+      for (const id of draft.recordIds || []) state.processed[id] = expiry;
+    }
+    state.incoming = {};
+    state.drafts = {};
+    state.processed = Object.fromEntries(Object.entries(state.processed).slice(-10000));
+  });
+  pendingDrafts.clear();
+}
+
+const lifecycleHooks = {
+  forgetChat: revokeAccountDrafts,
+  revokeUser: revokeAccountDrafts,
+  statusLines({ userId, isPrivate }) {
+    if (isPrivate && belongsToOwner(userId) && stateStore?.health().ready) {
+      return "Черновики ассистента аккаунта: " + Array.from(pendingDrafts.values()).filter(({ authLease }) => !authLease || auth.valid(authLease)).length;
+    }
+  },
+  exportData({ userId }) {
+    if (!belongsToOwner(userId) || !stateStore?.health().ready) return;
+    const state = stateStore.snapshot();
+    const drafts = Object.values(state.drafts).map(({ id, chatId, incomingText, reply, createdAt }) => ({ id, chatId, incomingText, reply, createdAt }));
+    const incoming = Object.values(state.incoming).map(({ chatId, incomingText }) => ({ chatId, incomingText }));
+    if (drafts.length || incoming.length) return { drafts, incoming };
+  }
+};
+
 module.exports = {
   startAccountAssistant,
   stopAccountAssistant,
   waitForAccountTasks,
   getAccountAssistantStatus,
-  findAutoSendRisk
+  findAutoSendRisk,
+  lifecycleHooks
 };

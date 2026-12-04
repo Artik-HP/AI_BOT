@@ -1,3 +1,4 @@
+if (require.main === module) { require("dotenv").config(); }
 const logger = require("../src/utils/logger");
 const { buildConfig, parseBoolean } = require("../src/config");
 const { safeHandler } = require("../src/utils/safe");
@@ -253,8 +254,6 @@ module.exports = {
 };
 
 if (require.main === module) {
-  require("dotenv").config();
-
   startUserbot().catch((error) => {
     logger.error("Userbot failed to start:", error);
     process.exit(1);

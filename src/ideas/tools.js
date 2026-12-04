@@ -5,7 +5,7 @@ const bank = require("./bank");
 const { TECHNIQUES } = require("./catalog");
 const { INGREDIENTS, SHAPE_NAMES, drawSparks, formatSpark, labelOf } = require("./spark");
 
-// The four functions of the "ideas" character, merged into the registry of companion/tools.js. Same rules as there:
+// The functions of the "ideas" character, merged into the registry of companion/tools.js. Same rules as there:
 // the model never says whose data it means (the owner is the person whose message is answered, ctx.userId, in this
 // chat, ctx.chatId), every argument is checked against an explicit spec, and any problem comes back as { ok: false }.
 
@@ -122,6 +122,29 @@ const IDEA_TOOL_DEFINITIONS = [
         required: ["id"]
       }
     }
+  },
+  {
+    type: "function",
+    function: {
+      name: "idea_get",
+      description: "Read one saved idea from this person's bank in this chat, using its exact 8-character code. Returns the full pitch, status, tags and next step if set. If only a title or topic is known, use idea_list.",
+      parameters: {
+        type: "object",
+        properties: {
+          id: { type: "string", description: "The 8-character idea code supplied by the person or returned by the bank" }
+        },
+        required: ["id"],
+        additionalProperties: false
+      }
+    }
+  },
+  {
+    type: "function",
+    function: {
+      name: "idea_stats",
+      description: "Count all ideas in this person's bank in this chat and count how many are new, exploring, done or parked. Use for an overview or exact counts, without paging through the list.",
+      parameters: { type: "object", properties: {}, additionalProperties: false }
+    }
   }
 ];
 
@@ -220,9 +243,33 @@ function ideaList(args, ctx) {
   return ok(ctx.store.view((data) => bank.listIdeas(data, bank.scopeKey(ctx.chatId, ctx.userId), parsed.value)));
 }
 
+const ID_RULE = { type: "string", min: 1, max: 24, required: true };
+
+function ideaGet(args, ctx) {
+  const parsed = parseArgs(args, { id: ID_RULE });
+
+  if (!parsed.ok) {
+    return invalid(parsed);
+  }
+
+  const id = bank.normalizeId(parsed.value.id);
+
+  if (!id) {
+    return fail("invalid_id");
+  }
+
+  const idea = bank.getFor(ctx.store, ctx.chatId, ctx.userId, id);
+  return idea ? ok({ idea }) : fail("not_found", { id });
+}
+
+function ideaStats(args, ctx) {
+  const parsed = parseArgs(args, {});
+  return parsed.ok ? ok(bank.countsFor(ctx.store, ctx.chatId, ctx.userId)) : invalid(parsed);
+}
+
 // The id is checked after cleaning (bank.normalizeId), so a copied "#A1B2C3D4" is accepted.
 const UPDATE_SPEC = {
-  id: { type: "string", min: 1, max: 24, required: true },
+  id: ID_RULE,
   title: { type: "string", min: 2, max: IDEA_LIMITS.titleChars },
   pitch: { type: "string", min: 5, max: IDEA_LIMITS.pitchChars },
   tags: TAGS_RULE,
@@ -264,7 +311,9 @@ const IDEA_HANDLERS = {
   idea_spark: ideaSpark,
   idea_save: ideaSave,
   idea_list: ideaList,
-  idea_update: ideaUpdate
+  idea_update: ideaUpdate,
+  idea_get: ideaGet,
+  idea_stats: ideaStats
 };
 
 module.exports = {

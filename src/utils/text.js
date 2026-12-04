@@ -1,6 +1,7 @@
 const TELEGRAM_MESSAGE_LIMIT = 4096;
 const MIN_CUT_RATIO = 0.5;
 const CUT_SEPARATORS = ["\n\n", "\n", " "];
+const graphemes = new Intl.Segmenter("und", { granularity: "grapheme" });
 
 // Control characters, zero-width and bidi-override characters, line/paragraph separators.
 const STRIPPED_RANGES = [
@@ -25,6 +26,10 @@ function findCutPoint(text, limit) {
   if (isHighSurrogate(text.charCodeAt(end - 1))) {
     end -= 1;
   }
+  const segment = graphemes.segment(text).containing(end);
+  // A single pathological cluster may itself exceed Telegram's limit. Keep the
+  // surrogate-safe hard cut then, so splitting always progresses.
+  if (segment && segment.index > 0 && segment.index < end) { end = segment.index; }
 
   const window = text.slice(0, end);
   const minCut = Math.floor(end * MIN_CUT_RATIO);
@@ -69,7 +74,8 @@ function cutSafely(text, maxLength) {
     ? maxLength - 1
     : maxLength;
 
-  return source.slice(0, Math.max(0, cut));
+  const segment = graphemes.segment(source).containing(Math.max(0, cut));
+  return source.slice(0, Math.max(0, segment && segment.index < cut ? segment.index : cut));
 }
 
 // Telegram first/last names and similar profile fields go into prompts, so keep them short and flat.
@@ -90,6 +96,18 @@ function comparableText(value) {
   const key = source.replace(/ё/g, "е").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 
   return key || source;
+}
+
+// The form a searched text is compared in: lower case, "ё" as "е". Saving already compares titles and facts through
+// comparableText, so searching must not tell "ёлка" from "елка" either.
+function searchText(value) {
+  return String(value ?? "").toLowerCase().replace(/ё/g, "е");
+}
+
+// The words of a search query: letters and digits from two characters on. Russian endings vary ("кофейня",
+// "кофейни"), so a word longer than five characters is looked up by its stem without the last two. No morphology.
+function searchTokens(query) {
+  return searchText(query).match(/[\p{L}\p{N}]{2,}/gu)?.map((word) => (word.length > 5 ? word.slice(0, word.length - 2) : word)) || [];
 }
 
 // Removes trailing spaces and tabs from every line. The obvious /[ \t]+\n/g is quadratic on a long run of
@@ -115,5 +133,7 @@ module.exports = {
   splitMessage,
   cutSafely,
   comparableText,
+  searchText,
+  searchTokens,
   trimLineEnds
 };

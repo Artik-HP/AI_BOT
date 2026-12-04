@@ -36,3 +36,9 @@ coverage/
 *.sqlite-wal
 *.sqlite-journal
 config.env
+*.account.json*
+*.writer-lock/
+*.tmp
+/interactive-state.json
+/test-results/
+/.codex-backups/

@@ -41,44 +41,6 @@ function clip(text, maxLength = MAX_DESCRIPTION_CHARS) {
   return value.length > maxLength ? `${value.slice(0, maxLength)}…` : value;
 }
 
-function getErrorDetails(error) {
-  const data = error.response?.data;
-
-  if (Buffer.isBuffer(data)) {
-    const text = data.toString("utf8");
-
-    try {
-      return JSON.parse(text);
-    } catch {
-      return text.slice(0, 1000);
-    }
-  }
-
-  return data || error.message;
-}
-
-function getResponseBodyText(error) {
-  const data = error?.response?.data ?? error?.details;
-
-  if (data == null) {
-    return "";
-  }
-
-  if (Buffer.isBuffer(data)) {
-    return data.toString("utf8");
-  }
-
-  if (typeof data === "string") {
-    return data;
-  }
-
-  try {
-    return JSON.stringify(data);
-  } catch {
-    return "";
-  }
-}
-
 function describeError(error) {
   if (error == null) {
     return "unknown error";
@@ -104,8 +66,7 @@ function describeError(error) {
   return redact(clip([
     head ? `${head}:` : "",
     message,
-    meta ? `[${meta}]` : "",
-    getResponseBodyText(error)
+    meta ? `[${meta}]` : ""
   ].filter(Boolean).join(" ")));
 }
 
@@ -129,7 +90,6 @@ module.exports = {
   ApiError,
   clip,
   describeError,
-  getErrorDetails,
   isTransientError,
   toSafeError
 };

@@ -25,6 +25,17 @@ test("buildConfig: значения по умолчанию без предуп�
   assert.deepEqual(config.BOT_ALLOWED_USER_IDS, []);
 });
 
+test("BOT_TIMEZONE: имя IANA принимается, неверное — предупреждение и пусто (UTC), пустое — пусто без предупреждения", () => {
+  assert.deepEqual([build({ BOT_TIMEZONE: " Europe/Kyiv " }).config.BOT_TIMEZONE, build({ BOT_TIMEZONE: "Europe/Kyiv" }).warnings], ["Europe/Kyiv", []]);
+  assert.equal(build().config.BOT_TIMEZONE, "");
+
+  const wrong = build({ BOT_TIMEZONE: "Kyiv+3" });
+
+  assert.equal(wrong.config.BOT_TIMEZONE, "");
+  assert.equal(wrong.warnings.length, 1);
+  assert.match(wrong.warnings[0], /BOT_TIMEZONE.*Europe\/Kyiv/);
+});
+
 test("буквально '25MB' больше не превращается в NaN и не отключает лимит (F022)", () => {
   const { config, warnings } = build({ MAX_AUDIO_BYTES: "25MB", MAX_IMAGE_BYTES: "512 KB" });
 
@@ -172,8 +183,23 @@ test("LOG_LEVEL и LOG_MESSAGES проходят ту же проверку, ч�
   const typo = build({ LOG_LEVEL: "debg", LOG_MESSAGES: "tru" });
 
   assert.equal(typo.config.LOG_LEVEL, "info", "опечатка не отключает логи молча");
-  assert.equal(typo.config.LOG_MESSAGES, false, "опечатка не включает логирование текстов");
+  assert.equal(typo.config.LOG_MESSAGES, false, "опечатка не включает логирование событий");
   assert.equal(typo.warnings.length, 2);
   assert.match(typo.warnings.join("\n"), /LOG_LEVEL/);
   assert.match(typo.warnings.join("\n"), /LOG_MESSAGES/);
+});
+
+test("control audit: a malformed nonempty allowlist must not grant public access", () => {
+  const { loadFresh } = require("../helpers/freshModules");
+  const access = loadFresh("services/access", { BOT_ALLOWED_USER_IDS: "@trusted_user", LOG_LEVEL: "silent" });
+  assert.equal(access.isUserAllowed(123456), false);
+});
+
+test("control audit: account journal cannot collide with conversation files", () => {
+  const path = require("path");
+  for (const suffix of ["", ".bak"]) {
+    const config = buildConfig({ BOT_TOKEN: VALID_TOKEN, OPENROUTER_API_KEY: VALID_KEY,
+      MEMORY_FILE: path.resolve("synthetic-memory.json"), ACCOUNT_ASSISTANT_STATE_FILE: path.resolve(`synthetic-memory.json${suffix}`) }, () => {});
+    assert.throws(() => validateConfig(config), /ACCOUNT_ASSISTANT_STATE_FILE/);
+  }
 });

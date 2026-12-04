@@ -227,3 +227,17 @@ test("startUserbot: подписка без фильтра incoming, обраб�
 test("startUserbot без настроек падает с понятной ошибкой до подключения", async () => {
   await assert.rejects(() => userbot.startUserbot({}), /Missing Telegram userbot configuration in \.env: TELEGRAM_API_ID/);
 });
+
+test("control audit: userbot CLI honors logging configuration from .env", () => {
+  const fs = require("fs");
+  const os = require("os");
+  const path = require("path");
+  const { spawnSync } = require("child_process");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "aibot-userbot-env-"));
+  fs.writeFileSync(path.join(dir, ".env"), "LOG_LEVEL=silent\n");
+  const env = { ...process.env, TELEGRAM_API_ID: "", TELEGRAM_API_HASH: "", TELEGRAM_STRING_SESSION: "" };
+  delete env.LOG_LEVEL;
+  const result = spawnSync(process.execPath, [path.resolve(__dirname, "../../scripts/userbot.js")], { cwd: dir, env, encoding: "utf8", timeout: 5000 });
+  assert.equal(result.status, 1, "missing synthetic credentials stop before connecting");
+  assert.ok(!result.stderr.includes("Userbot failed to start"));
+});

@@ -1,6 +1,7 @@
 const path = require("path");
 const logger = require("./utils/logger");
 const { parseBoolean } = require("./utils/parse");
+const { isValidTimeZone } = require("./utils/time");
 
 const ACCOUNT_ASSISTANT_MODES = ["approval", "auto", "dry-run"];
 const COMPANION_PERSONAS = ["ideas", "companion", "classic"];
@@ -161,21 +162,45 @@ function readUrl(env, name, fallback, warn) {
   }
 }
 
+// An IANA zone name (Europe/Kyiv). Empty means UTC, exactly as before the setting existed.
+function readTimeZone(env, name, warn) {
+  const raw = clean(env, name);
+
+  if (!raw) {
+    return "";
+  }
+
+  if (isValidTimeZone(raw)) {
+    return raw;
+  }
+
+  warn(`${name}: «${raw}» не часовой пояс IANA (например, Europe/Kyiv), время показывается в UTC`);
+  return "";
+}
+
 function buildConfig(env = process.env, warn = logger.warn) {
+  const memoryFile = clean(env, "MEMORY_FILE")
+    ? path.resolve(clean(env, "MEMORY_FILE"))
+    : path.join(__dirname, "..", "memory.json");
   const owner = {
     botToBot: readChatId(env, ["BOT_TO_BOT_OWNER_CHAT_ID"], warn),
     accountAssistant: readChatId(env, ["ACCOUNT_ASSISTANT_OWNER_CHAT_ID"], warn),
     generic: readChatId(env, ["BOT_OWNER_CHAT_ID"], warn),
     legacy: readChatId(env, ["OWNER_CHAT_ID"], warn)
   };
+  const defaultAudioModel = "google/gemini-2.5-flash";
+  let audioModel = readString(env, "OPENROUTER_AUDIO_MODEL", defaultAudioModel, warn);
+  if (audioModel === "thedrummer/cydonia-24b-v4.1") {
+    warn(`OPENROUTER_AUDIO_MODEL: прежняя модель поддерживает только текст; используется ${defaultAudioModel}.`);
+    audioModel = defaultAudioModel;
+  }
 
   const productName = readString(env, "PRODUCT_NAME", "Генератор идей", warn);
-  const memoryFile = env.MEMORY_FILE ? path.resolve(env.MEMORY_FILE) : path.join(__dirname, "..", "memory.json");
 
   return {
     MODEL: readString(env, "OPENROUTER_MODEL", "openai/gpt-4o-mini", warn),
     STT_MODEL: readString(env, "OPENROUTER_STT_MODEL", "openai/whisper-large-v3-turbo", warn),
-    AUDIO_FALLBACK_MODEL: readString(env, "OPENROUTER_AUDIO_MODEL", "thedrummer/cydonia-24b-v4.1", warn),
+    AUDIO_FALLBACK_MODEL: audioModel,
     VISION_MODEL: readString(env, "OPENROUTER_VISION_MODEL", "openai/gpt-4o-mini", warn),
     OPENROUTER_BASE_URL: readUrl(env, "OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1", warn),
     OPENROUTER_MAX_TOKENS: readNumber(env, "OPENROUTER_MAX_TOKENS", 1500, warn, { min: 16, integer: true }),
@@ -193,8 +218,10 @@ function buildConfig(env = process.env, warn = logger.warn) {
     HOST: readEnum(env, "HOST", ["127.0.0.1", "0.0.0.0", "::1", "::"], "127.0.0.1", warn),
     PRODUCT_NAME: productName,
     PUBLIC_BOT_URL: readUrl(env, "PUBLIC_BOT_URL", "", warn),
+    BOT_TIMEZONE: readTimeZone(env, "BOT_TIMEZONE", warn),
     HEALTH_TOKEN: clean(env, "HEALTH_TOKEN"),
     STT_LANGUAGE: readString(env, "OPENROUTER_STT_LANGUAGE", undefined, warn),
+    STT_TOTAL_TIMEOUT_MS: readNumber(env, "STT_TOTAL_TIMEOUT_MS", 60000, warn, { min: 1000, max: 300000, integer: true }),
     MAX_AUDIO_BYTES: readBytes(env, "MAX_AUDIO_BYTES", 25 * 1024 * 1024, warn),
     MAX_IMAGE_BYTES: readBytes(env, "MAX_IMAGE_BYTES", 10 * 1024 * 1024, warn),
     MEMORY_FILE: memoryFile,
@@ -228,6 +255,7 @@ function buildConfig(env = process.env, warn = logger.warn) {
 
     OWNER_CHAT_IDS: [...new Set(Object.values(owner).filter(Boolean))],
     BOT_ALLOWED_USER_IDS: readIdList(env, "BOT_ALLOWED_USER_IDS", warn),
+    BOT_ACCESS_RESTRICTED: Boolean(clean(env, "BOT_ALLOWED_USER_IDS")),
     RATE_LIMIT_MESSAGES: readNumber(env, "RATE_LIMIT_MESSAGES", 20, warn, { min: 1, integer: true }),
     RATE_LIMIT_WINDOW_MS: readNumber(env, "RATE_LIMIT_WINDOW_MS", 60 * 1000, warn, { min: 1000, integer: true }),
 
@@ -242,12 +270,12 @@ function buildConfig(env = process.env, warn = logger.warn) {
     BOT_TO_BOT_WINDOW_MS: readNumber(env, "BOT_TO_BOT_WINDOW_MS", 2 * 60 * 1000, warn, { min: 1, integer: true }),
     BOT_TO_BOT_MIN_INTERVAL_MS: readNumber(env, "BOT_TO_BOT_MIN_INTERVAL_MS", 2000, warn, { min: 0, integer: true }),
 
-    // The logger reads these two on every call (it sits below config in the dependency graph); they are parsed
-    // here as well so that a typo gets the same warning as any other setting.
+    // Parse once and inject below: the logger never independently reads environment settings.
     LOG_LEVEL: readEnum(env, "LOG_LEVEL", logger.LEVEL_NAMES, "info", warn),
     LOG_MESSAGES: readBoolean(env, "LOG_MESSAGES", false, warn),
 
     ACCOUNT_ASSISTANT_ENABLED: readBoolean(env, "ACCOUNT_ASSISTANT_ENABLED", false, warn),
+    ACCOUNT_ASSISTANT_STATE_FILE: path.resolve(clean(env, "ACCOUNT_ASSISTANT_STATE_FILE") || `${memoryFile}.account.json`),
     ACCOUNT_ASSISTANT_MODE: readEnum(env, "ACCOUNT_ASSISTANT_MODE", ACCOUNT_ASSISTANT_MODES, "approval", warn),
     ACCOUNT_ASSISTANT_AUTO_ALLOW_ANY: readBoolean(env, "ACCOUNT_ASSISTANT_AUTO_ALLOW_ANY", false, warn),
     ACCOUNT_ASSISTANT_OWNER_CHAT_ID: owner.accountAssistant || owner.generic || owner.legacy,
@@ -268,9 +296,16 @@ function buildConfig(env = process.env, warn = logger.warn) {
 }
 
 const CONFIG = buildConfig();
+logger.configure(CONFIG);
 
 function validateConfig(config = CONFIG) {
   const problems = [];
+  if (config.ACCOUNT_ASSISTANT_STATE_FILE && config.MEMORY_FILE) {
+    const canonical = (file) => process.platform === "win32" ? path.resolve(file).toLowerCase() : path.resolve(file);
+    if ([config.MEMORY_FILE, `${config.MEMORY_FILE}.bak`].some((file) => canonical(file) === canonical(config.ACCOUNT_ASSISTANT_STATE_FILE))) {
+      problems.push("ACCOUNT_ASSISTANT_STATE_FILE должен отличаться от MEMORY_FILE и его резервной копии");
+    }
+  }
 
   if (!config.BOT_TOKEN) {
     problems.push("BOT_TOKEN не задан (токен выдаёт @BotFather)");

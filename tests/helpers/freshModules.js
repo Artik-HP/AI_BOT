@@ -19,6 +19,12 @@ function loadFresh(relativePath, env = {}) {
 
   for (const key of Object.keys(require.cache)) {
     if (key.startsWith(SRC)) {
+      if (key.endsWith(`${path.sep}services${path.sep}memory.js`)) {
+        const memory = require.cache[key].exports;
+        memory.flushMemory?.();
+        memory.closeMemory?.();
+        process.removeListener("beforeExit", memory.flushMemory);
+      }
       delete require.cache[key];
     }
   }

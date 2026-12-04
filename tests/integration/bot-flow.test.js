@@ -116,7 +116,8 @@ test("сбой ИИ: пользователь получает нейтраль�
     assert.match(tg.texts()[0], /Не получилось получить ответ от ИИ/);
     assert.doesNotMatch(tg.texts()[0], /OPENROUTER|\.env|API_KEY/);
     assert.equal(or.chatRequests().length, 2, "временная ошибка 5xx: один повтор");
-    assert.match(app.output(), /AI error:.*upstream down/);
+    assert.match(app.output(), /AI error:.*status=500/);
+    assert.doesNotMatch(app.output(), /upstream down/, "upstream body is not logged");
   });
 });
 
@@ -142,7 +143,7 @@ test("HTTP 200 с телом {error} - это ошибка, а не «пусто
     tg.message({ chatId: 4010, text: "привет" });
     await tg.waitFor(() => tg.texts().length >= 1, 10000, "сообщение об ошибке");
 
-    assert.match(app.output(), /Provider returned error/);
+    assert.match(app.output(), /OpenRouter provider request failed.*status=502/);
     assert.doesNotMatch(app.output(), /пустой ответ/);
   });
 });
@@ -177,6 +178,20 @@ test("голос -> текст -> ответ: расшифровка доход�
     const lastUser = or.chatRequests()[0].body.messages.at(-1).content;
 
     assert.match(lastUser, /расскажи про нейрохимию/);
+  });
+});
+
+test("U5: голосовое идёт общим конвейером ответа — сбой ИИ после расшифровки даёт текст ошибки ИИ, как у текста", async () => {
+  await withApp({}, async ({ tg, or }) => {
+    tg.addFile("v-ai-down", "voice/ai-down.oga", Buffer.alloc(4000, 2));
+    or.stt = () => ({ status: 200, body: { text: "придумай что-нибудь" } });
+    or.chat = () => failure(400, "bad request");
+    tg.message({ chatId: 4016, voice: VOICE("v-ai-down", 4000) });
+    await tg.waitFor(() => tg.texts().length >= 1, 10000, "сообщение об ошибке");
+    await tg.quiet(150);
+
+    assert.equal(or.sttRequests().length, 1);
+    assert.deepEqual(tg.texts(), ["Не получилось получить ответ от ИИ. Попробуй ещё раз чуть позже."]);
   });
 });
 
@@ -216,8 +231,26 @@ test("голос больше лимита отклоняется до скач�
     await tg.waitFor(() => tg.texts().length >= 1, 8000, "отказ");
 
     assert.match(tg.texts()[0], /Файл слишком большой\. Лимит: 1 МБ/);
+    assert.match(tg.texts()[0], /текст вручную/);
     assert.equal(tg.sent("getFile").length, 0);
     assert.equal(or.requests.length, 0);
+  });
+});
+
+test("audio recovery: rejected format gives a working manual-text continuation", async () => {
+  await withApp({}, async ({ tg, or }) => {
+    tg.addFile("v-format", "voice/format.oga", Buffer.alloc(100, 7));
+    or.stt = () => failure(415, "synthetic private format error");
+    or.chat = ({ body }) => body.messages?.some((m) => Array.isArray(m.content)) ? failure(415, "synthetic audio rejected") : reply("manual continuation accepted");
+    tg.message({ chatId: 4050, voice: VOICE("v-format", 100) });
+    await tg.waitFor(() => tg.texts().length >= 1, 10000, "audio recovery");
+    assert.match(tg.texts()[0], /MP3\/WAV/);
+    assert.ok(!tg.texts()[0].includes("synthetic private"));
+    tg.message({ chatId: 4050, text: "manual continuation" });
+    await tg.waitFor(() => tg.texts().includes("manual continuation accepted"), 10000, "manual continuation");
+    const current = or.chatRequests().at(-1).body.messages.at(-1).content;
+    assert.match(current, /manual continuation$/);
+    assert.doesNotMatch(current, /synthetic private|synthetic audio rejected/);
   });
 });
 

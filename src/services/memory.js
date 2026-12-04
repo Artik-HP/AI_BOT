@@ -4,6 +4,7 @@ const CONFIG = require("../config");
 const logger = require("../utils/logger");
 const { sanitizeInline, trimLineEnds } = require("../utils/text");
 const { PERSONAS, resolvePersona, usesCompanionEngine, buildPersonaPrompt } = require("../companion/persona");
+const { acquireStorageOwner } = require("../utils/storageOwner");
 
 const {
   MAX_HISTORY_MESSAGES,
@@ -23,10 +24,15 @@ const normalizedMemories = new WeakSet();
 let saveTimer = null;
 let writeInFlight = null;
 let saveGeneration = 0;
+let tempSequence = 0;
 let lastBackupAt = 0;
 let lastSaveFailed = false;
 let dirty = false;
-const users = loadMemory();
+let closed = false;
+const owner = acquireStorageOwner(CONFIG.MEMORY_FILE);
+let users;
+try { users = loadMemory(); }
+catch (error) { owner.release(); throw error; }
 
 process.once("beforeExit", flushMemory);
 
@@ -37,11 +43,13 @@ function ensureMemoryDirectory() {
 function readMemoryFile(filePath) {
   const raw = fs.readFileSync(filePath, "utf8");
 
-  if (!raw.trim()) {
-    return {};
+  let parsed;
+  try { parsed = JSON.parse(raw); }
+  catch { throw Object.assign(new SyntaxError("Memory JSON is invalid; the original file must be preserved"), { code: "MEMORY_INVALID" }); }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Memory root must be an object");
   }
-
-  return normalizeMemoryStore(JSON.parse(raw));
+  return normalizeMemoryStore(parsed);
 }
 
 // An unreadable file is moved aside instead of being overwritten by the next save,
@@ -54,6 +62,7 @@ function quarantineCorruptFile(filePath) {
     logger.error(`Memory file is unreadable and was moved to ${target}`);
   } catch (error) {
     logger.error("Could not move the unreadable memory file aside:", error);
+    throw error;
   }
 }
 
@@ -72,6 +81,7 @@ function tryLoadMemoryFile(filePath, label) {
 }
 
 function loadMemory() {
+  owner.assertOwned();
   const primary = tryLoadMemoryFile(CONFIG.MEMORY_FILE, "primary file");
 
   if (primary) {
@@ -93,12 +103,13 @@ function isBackupDue(now) {
 }
 
 function createTempFilePath() {
-  return `${CONFIG.MEMORY_FILE}.${process.pid}.${Date.now()}.tmp`;
+  return `${CONFIG.MEMORY_FILE}.${process.pid}.${Date.now()}.${++tempSequence}.tmp`;
 }
 
 // Synchronous, used for shutdown and tests. Bumping the generation makes an in-flight async write
 // discard itself instead of overwriting this newer snapshot.
 function saveMemory() {
+  owner.assertOwned();
   const tempFile = createTempFilePath();
 
   clearTimeout(saveTimer);
@@ -117,6 +128,7 @@ function saveMemory() {
     }
 
     lastSaveFailed = false;
+    return true;
   } catch (error) {
     dirty = true;
     lastSaveFailed = true;
@@ -127,6 +139,7 @@ function saveMemory() {
     } catch (cleanupError) {
       logger.error("Memory temp cleanup error:", cleanupError);
     }
+    return false;
   }
 }
 
@@ -143,11 +156,23 @@ async function writeMemoryFileAsync(json, generation) {
       return;
     }
 
-    await fs.promises.rename(tempFile, CONFIG.MEMORY_FILE);
+    // No await between the generation check and commit: a synchronous shutdown
+    // flush must not be overwritten by an older rename already waiting in libuv.
+    owner.assertOwned();
+    fs.renameSync(tempFile, CONFIG.MEMORY_FILE);
 
     if (isBackupDue(Date.now())) {
-      await fs.promises.copyFile(CONFIG.MEMORY_FILE, MEMORY_BACKUP_FILE);
-      lastBackupAt = Date.now();
+      const backupTemp = `${tempFile}.backup`;
+      try {
+        await fs.promises.copyFile(CONFIG.MEMORY_FILE, backupTemp);
+        if (generation === saveGeneration && !closed) {
+          owner.assertOwned();
+          fs.renameSync(backupTemp, MEMORY_BACKUP_FILE);
+          lastBackupAt = Date.now();
+        }
+      } finally {
+        await fs.promises.rm(backupTemp, { force: true }).catch(() => {});
+      }
     }
   } catch (error) {
     await fs.promises.rm(tempFile, { force: true }).catch(() => {});
@@ -177,7 +202,7 @@ function runScheduledSave() {
     .finally(() => {
       writeInFlight = null;
 
-      if (dirty) {
+      if (dirty && !closed) {
         scheduleSave();
       }
     });
@@ -185,6 +210,7 @@ function runScheduledSave() {
 
 // Marks the store as changed. Writes are batched: one write per debounce window, off the event loop.
 function scheduleSave() {
+  owner.assertOwned();
   dirty = true;
 
   if (saveTimer || writeInFlight) {
@@ -199,8 +225,19 @@ function scheduleSave() {
 
 function flushMemory() {
   if (dirty || writeInFlight) {
-    saveMemory();
+    return saveMemory();
   }
+  return true;
+}
+
+function closeMemory() {
+  if (closed) { return; }
+  flushMemory();
+  closed = true;
+  clearTimeout(saveTimer);
+  saveTimer = null;
+  process.removeListener("beforeExit", flushMemory);
+  owner.release();
 }
 
 function normalizeMemoryStore(store) {
@@ -765,6 +802,11 @@ function getUserCount() {
   return Object.keys(users).length;
 }
 
+// Registered in src/bot.js (src/lifecycle.js): /reset forgets the talk of the chat.
+const lifecycleHooks = {
+  forgetChat: (chatId) => resetMemory(chatId)
+};
+
 module.exports = {
   MAX_HISTORY_MESSAGES,
   MAX_STORED_MESSAGES: MAX_STORED_CHAT_MESSAGES,
@@ -772,12 +814,14 @@ module.exports = {
   loadMemory,
   saveMemory,
   flushMemory,
+  closeMemory,
   getUserMemory,
   remember,
   resetMemory,
   getPersona,
   setPersona,
   getUserCount,
+  lifecycleHooks,
   updatePersonalityMemory,
   getLastMessageByRole,
   buildSystemPrompt,

@@ -79,3 +79,16 @@ test("ошибки опроса: другая ошибка внутри окна
   assert.match(lines[1], /другой экземпляр бота/, "подсказка про 409 не потеряна");
   assert.match(lines[2], /до этого пропущено 1 повторов/);
 });
+
+test("control audit: polling distinguishes network subtypes under the same EFATAL wrapper", () => {
+  const log = createPollingErrorLogger(() => 1000);
+  const lines = captureErrors(() => {
+    log(Object.assign(new Error("EFATAL: ECONNRESET"), { code: "EFATAL" }));
+    log(Object.assign(new Error("EFATAL: ETIMEDOUT"), { code: "EFATAL" }));
+    log(Object.assign(new Error("EFATAL: ETIMEDOUT"), { code: "EFATAL" }));
+    log(new Error("ETELEGRAM: 401 Unauthorized"));
+    log(new Error("ETELEGRAM: 409 Conflict"));
+    log(Object.assign(new Error("EFATAL: ECONNRESET"), { code: "EFATAL" }));
+  });
+  assert.equal(lines.length, 5);
+});

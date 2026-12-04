@@ -48,7 +48,7 @@ test("ошибка запроса к OpenRouter не несёт ключа, за
     assert.ok(!dump(error).includes(TEST_OPENROUTER_KEY), "ключ OpenRouter в дампе ошибки");
     assert.ok(!dump(error).includes("Bearer"));
     assert.ok(!dump(error).includes(PRIVATE_TEXT), "текст диалога в дампе ошибки");
-    assert.match(error.message, /invalid key/);
+    assert.match(error.message, /status=401/);
   });
 });
 
@@ -62,13 +62,23 @@ test("временная ошибка повторяется один раз, п
 
     or.requests.length = 0;
     or.chat = () => failure(503, "still busy");
-    await assert.rejects(openrouter.requestAICompletion([{ role: "user", content: "привет" }]), /still busy/);
+    await assert.rejects(openrouter.requestAICompletion([{ role: "user", content: "привет" }]), /status=503/);
     assert.equal(or.chatRequests().length, 2, "ровно один повтор");
 
     or.requests.length = 0;
     or.chat = () => failure(400, "bad request");
-    await assert.rejects(openrouter.requestAICompletion([{ role: "user", content: "привет" }]), /bad request/);
+    await assert.rejects(openrouter.requestAICompletion([{ role: "user", content: "привет" }]), /status=400/);
     assert.equal(or.chatRequests().length, 1, "400 не лечится повтором");
+  });
+});
+
+test("control audit: HTTP 200 provider errors cannot echo private request content", async () => {
+  await withOpenRouter(async ({ or, openrouter }) => {
+    or.chat = () => ({ status: 200, body: { error: { code: 401, message: PRIVATE_TEXT, metadata: { raw: PRIVATE_TEXT } } } });
+    const error = await openrouter.requestAICompletion([{ role: "user", content: PRIVATE_TEXT }]).catch((caught) => caught);
+    assert.equal(error.status, 401);
+    assert.ok(!dump(error).includes(PRIVATE_TEXT));
+    assert.equal(error.details, undefined);
   });
 });
 
@@ -101,7 +111,7 @@ test("ошибки расшифровки голоса не содержат к�
 test("парсер черновиков ассистента: JSON, JSON в блоке кода и простой текст", () => {
   const { parseAccountAssistantDraft } = loadFresh("services/openrouter", {
     OPENROUTER_API_KEY: TEST_OPENROUTER_KEY,
-    MEMORY_FILE: path.join(os.tmpdir(), "aibot-parse.json"),
+    MEMORY_FILE: path.join(fs.mkdtempSync(path.join(os.tmpdir(), "aibot-parse-")), "memory.json"),
     LOG_LEVEL: "silent"
   });
 
@@ -115,7 +125,7 @@ test("парсер черновиков ассистента: JSON, JSON в бл
 test("разбор черновика не зависает на огромной пробельной серии в ответе модели", () => {
   const { parseAccountAssistantDraft } = loadFresh("services/openrouter", {
     OPENROUTER_API_KEY: TEST_OPENROUTER_KEY,
-    MEMORY_FILE: path.join(os.tmpdir(), "aibot-parse-big.json"),
+    MEMORY_FILE: path.join(fs.mkdtempSync(path.join(os.tmpdir(), "aibot-parse-big-")), "memory.json"),
     LOG_LEVEL: "silent"
   });
   const started = Date.now();

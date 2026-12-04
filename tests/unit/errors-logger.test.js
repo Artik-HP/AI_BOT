@@ -22,7 +22,7 @@ function makeAxiosError() {
   return error;
 }
 
-function withEnv(values, fn) {
+function withEnv(values, fn, configure = true) {
   const saved = {};
 
   for (const [name, value] of Object.entries(values)) {
@@ -31,6 +31,7 @@ function withEnv(values, fn) {
   }
 
   try {
+    if (configure) { logger.configure(require("../../src/config").buildConfig(process.env, () => {})); }
     return fn();
   } finally {
     for (const [name, value] of Object.entries(saved)) {
@@ -40,6 +41,7 @@ function withEnv(values, fn) {
         process.env[name] = value;
       }
     }
+    if (configure) { logger.configure(require("../../src/config").buildConfig(process.env, () => {})); }
   }
 }
 
@@ -70,7 +72,7 @@ test("describeError: ошибка axios не раскрывает заголов
   assert.ok(!description.includes("Bearer"));
   assert.ok(!description.includes("МОЁ-ЛИЧНОЕ-СООБЩЕНИЕ"));
   assert.match(description, /status=401/);
-  assert.match(description, /invalid key/);
+  assert.doesNotMatch(description, /invalid key/, "provider body is not a safe diagnostic channel");
   assert.match(description, /POST https:\/\/openrouter\.ai/);
 });
 
@@ -151,7 +153,7 @@ test("logger: уровни, редактирование секретов и ф�
   }
 });
 
-test("logger.message: тексты сообщений пишутся только при LOG_MESSAGES=true", () => {
+test("logger.message: LOG_MESSAGES=true включает события без текста сообщения", () => {
   const lines = [];
   logger.setOutput({ info: (line) => lines.push(line) });
 
@@ -161,8 +163,33 @@ test("logger.message: тексты сообщений пишутся тольк�
 
     withEnv({ LOG_MESSAGES: "true" }, () => logger.message("in", { chat: 1 }, "секретный текст"));
     assert.equal(lines.length, 1);
-    assert.match(lines[0], /секретный текст/);
+    assert.match(lines[0], /\[in\].*"chat":1/);
+    assert.doesNotMatch(lines[0], /секретный текст/);
   } finally {
     logger.setOutput({ info: (line) => console.log(line) });
   }
+});
+
+test("control audit: logger consumes validated injected configuration", () => {
+  const { buildConfig } = require("../../src/config");
+  const lines = [];
+  logger.setOutput({ info: (line) => lines.push(line) });
+  try {
+    const config = buildConfig({ LOG_LEVEL: "silent", LOG_MESSAGES: false }, () => {});
+    logger.configure?.(config);
+    withEnv({ LOG_LEVEL: "debug", LOG_MESSAGES: "true" }, () => logger.message("in", {}, "private marker"), false);
+    assert.equal(lines.length, 0);
+  } finally {
+    logger.configure?.(buildConfig({}, () => {}));
+    logger.setOutput({ info: (line) => console.log(line) });
+  }
+});
+
+test("control audit: provider error bodies never become log text", () => {
+  const error = makeAxiosError();
+  error.response.data = { error: { message: "echoed-private-input-marker", metadata: { raw: "another-private-marker" } } };
+  const description = describeError(error);
+  assert.ok(!description.includes("echoed-private-input-marker"));
+  assert.ok(!description.includes("another-private-marker"));
+  assert.match(description, /status=401/);
 });
