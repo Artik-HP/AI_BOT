@@ -10,7 +10,7 @@ const { TEST_PASSWORD, TEST_PASSWORD_HASH } = require("./authFixture");
 
 const ROOT = process.env.APP_ROOT || path.join(__dirname, "..", "..");
 const MAX_LAUNCH_ATTEMPTS = 4;
-const LEGACY_SHIM = path.join(__dirname, "..", "..", "audit-reports", "evidence", "harness", "redirect-shim.js");
+const LEGACY_SHIM = path.join(__dirname, "legacy-redirect-shim.js");
 
 function freePort() {
   return new Promise((resolve) => {

@@ -550,4 +550,4 @@ npm run check
 - [Собеседник, правила RPG и напоминания](docs/COMPANION.md)
 - [Сценарии и форматы лаборатории](docs/AI_LAB.md)
 - [PostgreSQL, доступ и VPS](docs/COMMERCIAL_SETUP.md)
-- [История аудитов и проверок](audit-reports/)
+- [Устройство Spark Engine](docs/SPARK_ENGINE.md)

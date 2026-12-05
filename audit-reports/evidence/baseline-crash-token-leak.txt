@@ -1,1 +1,0 @@
-{"exited":{"code":1,"signal":null},"crashDumpContainsBotToken":true,"crashDumpContainsRequestUrlWithBotPath":true,"crashDumpLines":881}
